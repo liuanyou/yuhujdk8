@@ -121,6 +121,40 @@ void YuhuDebugInformationRecorder::release() {
   }
 }
 
+// ---- statepoint_id collision discriminator (see doc/yuhu/activities/088) ----
+// The three registration routines below key solely on statepoint_id and skip a
+// re-registration when the id already exists.  LLVM inlining can hand the SAME
+// statepoint_id to several distinct call sites; the tier-6 loop passes
+// (LoopRotate/LICM/Unroll, enabled by YuhuLoopOptimization) reorder blocks, which
+// changes which physical site wins the skip-if-exists registration.  If the
+// winner's bci/type/frame-shape differs from a colliding copy, the runtime later
+// applies the wrong call-site / deopt-bundle / frame-layout metadata and a GC root
+// scan can read a non-oop slot as an oop -> the "narrow klass value can never be
+// zero" VM-root-table assert class.  These checks are diagnostic-only: a genuine
+// mismatch prints both registrations and asserts; identical re-registrations (the
+// common, harmless 1:M machine-code case) stay silent.  Debug builds only.
+#ifdef ASSERT
+static bool yuhu_same_inline_site(YuhuInlineNodeOrMethod* x, YuhuInlineNodeOrMethod* y) {
+  if (x == y) return true;
+  if (x == NULL || y == NULL) return false;
+  if (x->is_inline_node() != y->is_inline_node()) return false;
+  if (!x->is_inline_node()) return x->as_method() == y->as_method();
+  YuhuInlineNode* nx = x->as_inline_node();
+  YuhuInlineNode* ny = y->as_inline_node();
+  return nx->method() == ny->method() && nx->bci() == ny->bci() &&
+         nx->inline_depth() == ny->inline_depth() && nx->parent() == ny->parent();
+}
+
+static void yuhu_dump_inline_site(const char* tag, YuhuInlineNodeOrMethod* nm) {
+  tty->print("%s=", tag);
+  if (nm == NULL) { tty->print("(null)"); return; }
+  if (!nm->is_inline_node()) { tty->print("method(m=%p)", (void*)nm->as_method()); return; }
+  YuhuInlineNode* n = nm->as_inline_node();
+  tty->print("node(m=%p bci=%d depth=%d parent=%p)",
+             (void*)n->method(), n->bci(), n->inline_depth(), (void*)n->parent());
+}
+#endif // ASSERT
+
 // Register call site for JITLink correlation
 void YuhuDebugInformationRecorder::register_call_site(uint64_t statepoint_id,
                                                        YuhuInlineNodeOrMethod* node_method,
@@ -132,6 +166,24 @@ void YuhuDebugInformationRecorder::register_call_site(uint64_t statepoint_id,
     });
     // skip registration if already exists
     if (index != -1) {
+#ifdef ASSERT
+        CallSiteEntry* prev = _call_site_entries->at(index);
+        bool diff = (prev->bci != bci) ||
+                    (prev->call_site_type != call_site_type) ||
+                    (prev->call_target != call_target) ||
+                    !yuhu_same_inline_site(prev->inline_node_or_method, node_method);
+        if (diff) {
+            tty->print_cr("[YuhuIdCollision][call_site] func='%s' duplicate statepoint_id=" UINT64_FORMAT
+                          " but call-site metadata differs:", _mangled_func_name.c_str(), statepoint_id);
+            tty->print("    winner: bci=%d type=%d target=" UINT64_FORMAT " ",
+                       prev->bci, (int)prev->call_site_type, prev->call_target);
+            yuhu_dump_inline_site("site", prev->inline_node_or_method); tty->cr();
+            tty->print("    dup:    bci=%d type=%d target=" UINT64_FORMAT " ",
+                       bci, (int)call_site_type, call_target);
+            yuhu_dump_inline_site("site", node_method); tty->cr();
+        }
+        assert(!diff, "statepoint_id collision with differing call-site metadata (loop-pass reordering may pick the wrong winner) - see [YuhuIdCollision]");
+#endif
         return;
     }
     auto call_site_entry = new (_arena) CallSiteEntry();
@@ -248,6 +300,32 @@ void YuhuDebugInformationRecorder::register_deopt_bundle(uint64_t statepoint_id,
     });
     // skip registration if already exists
     if (index != -1) {
+#ifdef ASSERT
+        DeoptBundle* prev = _deopt_bundles->at(index);
+        bool len_diff = (prev->locals->length() != locals_basic_type_list->length()) ||
+                        (prev->expression_stacks->length() != expressions_basic_type_list->length()) ||
+                        (prev->num_monitors != num_monitors);
+        bool content_diff = false;
+        if (!len_diff) {
+            for (int i = 0; i < prev->locals->length(); ++i) {
+                if (prev->locals->at(i) != locals_basic_type_list->at(i)) { content_diff = true; break; }
+            }
+            if (!content_diff) {
+                for (int i = 0; i < prev->expression_stacks->length(); ++i) {
+                    if (prev->expression_stacks->at(i) != expressions_basic_type_list->at(i)) { content_diff = true; break; }
+                }
+            }
+        }
+        bool diff = len_diff || content_diff;
+        if (diff) {
+            tty->print_cr("[YuhuIdCollision][deopt_bundle] func='%s' duplicate statepoint_id=" UINT64_FORMAT
+                          " but deopt bundle differs: winner(locals=%d expr=%d monitors=%d) vs dup(locals=%d expr=%d monitors=%d)",
+                          _mangled_func_name.c_str(), statepoint_id,
+                          prev->locals->length(), prev->expression_stacks->length(), prev->num_monitors,
+                          locals_basic_type_list->length(), expressions_basic_type_list->length(), num_monitors);
+        }
+        assert(!diff, "statepoint_id collision with differing deopt-bundle locals/stacks (wrong winner under loop reordering) - see [YuhuIdCollision]");
+#endif
         return;
     }
     auto deopt_bundle = new (_arena) DeoptBundle();
@@ -346,6 +424,26 @@ void YuhuDebugInformationRecorder::register_frame_layout_frame_fields(uint64_t s
     });
     // skip registration if already exists
     if (index != -1) {
+#ifdef ASSERT
+        FrameLayoutEntry* prev = _frame_layout_entries->at(index);
+        bool diff = (prev->header_words != header_words) ||
+                    (prev->monitor_words != monitor_words) ||
+                    (prev->stack_words != stack_words) ||
+                    (prev->locals_words != locals_words) ||
+                    (prev->extended_frame_words != extended_frame_words) ||
+                    !yuhu_same_inline_site(prev->inline_node_or_method, node_method);
+        if (diff) {
+            tty->print_cr("[YuhuIdCollision][frame_layout] func='%s' duplicate statepoint_id=" UINT64_FORMAT
+                          " but frame layout differs:", _mangled_func_name.c_str(), statepoint_id);
+            tty->print("    winner: header=%d monitor=%d stack=%d locals=%d ext=%d ",
+                       prev->header_words, prev->monitor_words, prev->stack_words, prev->locals_words, prev->extended_frame_words);
+            yuhu_dump_inline_site("site", prev->inline_node_or_method); tty->cr();
+            tty->print("    dup:    header=%d monitor=%d stack=%d locals=%d ext=%d ",
+                       header_words, monitor_words, stack_words, locals_words, extended_frame_words);
+            yuhu_dump_inline_site("site", node_method); tty->cr();
+        }
+        assert(!diff, "statepoint_id collision with differing frame layout (wrong winner under loop reordering) - see [YuhuIdCollision]");
+#endif
         return;
     }
     auto frame_layout_entry = new (_arena) FrameLayoutEntry();
