@@ -29,6 +29,12 @@
 #include "memory/generation.hpp"
 #include "runtime/os.hpp"
 #include "utilities/taskqueue.hpp"
+#ifndef PRODUCT
+// Yuhu record-time buffered-root tracer (YuhuStarRootFile flag + the sink in
+// yuhuRuntime.cpp).  Debug/slowdebug only so release builds pay nothing.
+#include "yuhu/yuhu_globals.hpp"
+#include "yuhu/yuhuRuntime.hpp"
+#endif
 
 // A BufferingOops closure tries to separate out the cost of finding roots
 // from the cost of applying closures to them.  It maintains an array of
@@ -75,6 +81,15 @@ protected:
     if (_buffer_curr == _buffer_top) {
       process_buffer();
     }
+#ifndef PRODUCT
+    if (YuhuStarRootFile != NULL) {
+      // Record-time: inspect the slot exactly as it is being buffered, before
+      // the (unattributable) flush.  is_narrow distinguishes a compressed root
+      // (needs narrow_oop decode) from a full-width machine-stack/native slot.
+      yuhu_trace_star_root((const void*)p, (uintptr_t)(*p),
+                           sizeof(T) == sizeof(narrowOop));
+    }
+#endif
     StarTask new_ref(p);
     *_buffer_curr = new_ref;
     ++_buffer_curr;

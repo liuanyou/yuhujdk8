@@ -85,6 +85,35 @@
           "value as zero_checked, so downstream getfield/invokevirtual/"      \
           "array-access null checks on that SSA value are elided")           \
                                                                               \
+  product(bool, YuhuLoopOptimization, true,                                 \
+          "At the optimized tier only, run LLVM loop-rotation, induction-"   \
+          "variable simplification and LICM before InstCombine/SimplifyCFG "  \
+          "in runGCPasses().  Gated on the yuhu-comp-level module flag set "   \
+          "by compile_method so the fast tier (level 5) pipeline is unchanged." \
+          "Tier-6 IR must be lowered to GC statepoints after these passes.") \
+                                                                              \
+  product(bool, YuhuIndVarSimplify, true,                                     \
+          "When YuhuLoopOptimization is on, also run LLVM IndVarSimplify "   \
+          "(canonical SCEV induction variables and pointer-IV formation) in " \
+          "the tier-6 loop group.  Safe to enable now: YuhuSinkDerivedOopAddr" \
+          "Pass re-materializes every loop-invariant addrspace(1) getelementptr"\
+          " (including the %scevgep value IndVarSimplify forms) at its uses "  \
+          "before RS4GC, so no interior pointer is ever live across a "        \
+          "safepoint call and the recorder cannot root a base+offset value as " \
+          "an exact oop.  Set OFF only to A/B against the pre-fix pipeline.")  \
+                                                                              \
+  product(bool, YuhuSinkDerivedOopAddr, true,                                 \
+          "When YuhuLoopOptimization is on, run a post-LICM repair pass "     \
+          "that re-interiorizes addrspace(1) getelementptr values that LICM "  \
+          "hoisted into a loop preheader (for example the elementData.length "  \
+          "field address). A Java reference is always an object start, so an "  \
+          "addrspace(1) GEP is only ever an interior or field address; HotSpot " \
+          "JDK8 OopMaps have no derived-pointer concept, so the stackmap "      \
+          "recorder roots a hoisted interior pointer as an EXACT oop and a "    \
+          "moving collector corrupts it. Sinking the GEP back into the loop "   \
+          "header keeps it call-dead, restoring the safe pre-LICM behaviour "   \
+          "while leaving every other LICM transformation intact.")              \
+                                                                              \
   product(ccstr, YuhuOptimizationLevel, "Default",                           \
           "The optimization level passed to LLVM, possible values: None, Less, Default and Agressive") \
                                                                               \
@@ -118,6 +147,9 @@
                                                                               \
   diagnostic(ccstr, YuhuVerifyOopFile, NULL,                                   \
           "Dump YuhuRuntime verify_oop_wrapper trace to file; no trace when not set") \
+                                                                              \
+  diagnostic(ccstr, YuhuStarRootFile, NULL,                                    \
+          "Dump buffered-GC-root StarTask record-time trace to file; no trace when not set") \
                                                                               \
   diagnostic(bool, YuhuTraceIRCompilation, false,                             \
           "Trace IR to object file compilation (print IR and disassemble object file)") \

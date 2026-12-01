@@ -35,6 +35,15 @@ class Symbol;
 class YuhuRuntimeStub;
 class Monitor;
 
+// Record-time tracer for the buffered G1 non-heap root scan.  Called from
+// BufferingOopClosure::do_oop_work with the slot address and its raw value
+// just before the slot is pushed into the StarTask buffer, so a corrupt /
+// interior root is captured where it is recorded rather than at flush time.
+// Defined in yuhuRuntime.cpp; gated on the YuhuStarRootFile ccstr flag (no-op
+// when unset).  slot is the reference-containing address, raw is the bits read
+// from it, and is_narrow tells whether the slot is a narrowOop (compressed).
+void yuhu_trace_star_root(const void* slot, uintptr_t raw, bool is_narrow);
+
 // Stable cache key for a method: (klass_name, method_name, signature, access_flags)
 // All Symbol* are interned in HotSpot, so pointer comparison is safe.
 // This avoids collisions from ephemeral ciMethod* or reusable Method* pointers.

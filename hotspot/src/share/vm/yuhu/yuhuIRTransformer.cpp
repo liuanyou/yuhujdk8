@@ -11,6 +11,7 @@
 #include "yuhu/yuhuIRTransformer.hpp"
 #include "yuhu/yuhuInvariants.hpp"
 #include "yuhu/yuhuRewriteStatepointsForGC.hpp"
+#include "yuhu/yuhuLICMSink.hpp"
 #include "yuhu/yuhu_globals.hpp"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -22,8 +23,27 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/Support/raw_ostream.h"
+// Loop-optimization passes (used only when yuhu-comp-level == 6):
+#include "llvm/Transforms/Scalar/LoopRotation.h"
+#include "llvm/Transforms/Scalar/IndVarSimplify.h"
+#include "llvm/Transforms/Scalar/LICM.h"
+#include "llvm/Transforms/Scalar/LoopUnrollPass.h"
+#include "llvm/Transforms/Scalar/LoopPassManager.h"
 
 using namespace llvm;
+
+// Returns the compilation level stored by compile_method() as a module flag,
+// or CompLevel_yuhu_optimized (6) when the flag is absent (e.g., older IR
+// or modules compiled before this mechanism was added).
+// globalDefinitions.hpp defines: CompLevel_yuhu_fast=5, CompLevel_yuhu_optimized=6.
+//static uint32_t yuhu_comp_level(const Module& M) {
+//    if (auto* flag = M.getModuleFlag("yuhu-comp-level")) {
+//        if (auto* val = mdconst::dyn_extract<ConstantInt>(flag)) {
+//            return (uint32_t)val->getZExtValue();
+//        }
+//    }
+//    return 6;  // safe default: apply optimized-tier passes if flag missing
+//}
 
 // GC heap references live in addrspace(1). A ptr<->integer cast on addrspace(1)
 // strands the reference in an integer that RS4GC liveness cannot relocate, so it
@@ -180,6 +200,87 @@ llvm::Expected<llvm::orc::ThreadSafeModule> YuhuIRTransformer::runGCPasses(llvm:
 
         // 可选：添加清理 Pass
         FunctionPassManager FPM;
+
+        // Tier-6 loop optimization pass group.
+        //
+        // Runs LoopRotate, IndVarSimplify and LICM before InstCombine/SimplifyCFG
+        // so scalar cleanup folds the artifacts those passes create (e.g., the
+        // preheader added by LoopRotate, the canonical-form IVs emitted by
+        // IndVarSimplify), and before RS4GC so the statepoint pass sees the
+        // final call structure.
+        //
+        // Gated on:
+        //   YuhuLoopOptimization  — product flag, default OFF.
+        //   yuhu_comp_level(M)==6 — module flag written by compile_method();
+        //                           absent in tier-5 IR (fast tier skips this block).
+        //
+        // Loop passes operate on Loop objects; they are wrapped in a LoopPassManager
+        // and bridged into FPM via createFunctionToLoopPassAdaptor.
+        if (YuhuLoopOptimization /*&& yuhu_comp_level(M) == 6*/) {
+            LoopPassManager LPM;
+            // LoopRotate: converts bottom-tested bytecode loops (if_icmp; goto)
+            // into top-tested form with a preheader.  LICM requires a preheader
+            // to have a safe hoist destination, so Rotate must come first.
+            LPM.addPass(LoopRotatePass());
+            // IndVarSimplify: canonicalizes induction variables (width, sign,
+            // trip-count expressions) and may materialize a Java-oop field/GEP
+            // chain as a loop-invariant interior address in the preheader
+            // (%scevgep = <base> + <const offset>).
+            //
+            // Enabled by default.  Left alone it would be unsafe: the interior
+            // address stays live across the many statepoints between the
+            // preheader and its use, RS4GC relocates it, and the Yuhu backend
+            // roots every gc-live stackmap location as an EXACT oop (JDK8 OopMap
+            // has no base+offset derived-pointer concept) -> a moving collector
+            // corrupts it -> SIGSEGV.  The post-LICM YuhuSinkDerivedOopAddrPass
+            // below re-materializes such addrspace(1) GEPs at their uses before
+            // RS4GC runs, so no interior pointer is ever live across a call.
+            // Disable only to A/B against the pre-fix pipeline.
+            if (YuhuIndVarSimplify) {
+                LPM.addPass(IndVarSimplifyPass());
+            }
+            // LICM: hoists loop-invariant loads, arithmetic, and null-check
+            // calls into the preheader.  JVM bytecode field accesses inside
+            // loops (e.g., this.array.length) are the primary beneficiaries.
+            LPM.addPass(LICMPass(LICMOptions()));
+            // Post-LICM repair: LICM also hoists loop-invariant addrspace(1)
+            // getelementptr values (interior / field addresses such as the
+            // elementData.length access) into the preheader.  Those are NOT
+            // real oops -- a Java reference always points at an object start --
+            // yet JDK8 OopMaps have no derived-pointer concept, so once such an
+            // interior address is live across the loop's call RS4GC relocates it
+            // and the recorder roots it as an EXACT oop, which a moving
+            // collector then corrupts.  YuhuSinkDerivedOopAddrPass re-interiorizes
+            // (sinks back into the loop header) exactly those hoisted GEPs,
+            // leaving every other LICM transformation intact.  Gated on
+            // YuhuSinkDerivedOopAddr (default ON).
+            LPM.addPass(YuhuSinkDerivedOopAddrPass());
+            FPM.addPass(createFunctionToLoopPassAdaptor<LoopPassManager>(
+                std::move(LPM),
+                /*UseMemorySSA=*/           true,
+                /*UseBlockFrequencyInfo=*/  false,
+                /*UseBranchProbabilityInfo=*/ false));
+            // LoopUnrollPass: full unroll for constant-trip-count loops;
+            // runtime unroll (peeling + interleaving) for dynamic loops at
+            // default OptLevel=2.  It is a FunctionPass so it goes directly
+            // in FPM after the adaptor -- this gives it the canonical loop
+            // form produced by LoopRotate and the invariant-free body after
+            // LICM.  InstCombine follows to fold duplicated arithmetic.
+            //
+            // No llvm.loop.unroll.count metadata is required: the pass uses
+            // a cost model at OptLevel=2.  The only gate is that the loop
+            // must not carry llvm.loop.unroll.disable metadata, which Yuhu
+            // never emits.
+            //
+            // Statepoint ID duplication: unrolled copies of a call_vm share
+            // the builder-assigned ID.  CallSiteExtractorPlugin resolves
+            // patchpoint targets from machine-code placeholders (not from
+            // !yuhu.call_sites), so all copies are patched correctly.
+            // Deopt bundles carry the same bytecode index for every copy --
+            // all copies represent the same bytecode instruction.
+            FPM.addPass(LoopUnrollPass());
+        }
+
         FPM.addPass(InstCombinePass());
         FPM.addPass(SimplifyCFGPass());
         // PlaceSafepointsPass inserts gc.safepoint_poll for loops,

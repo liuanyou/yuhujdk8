@@ -123,6 +123,96 @@ static void yuhu_verify_oop_log_init() {
         } \
     } while(0)
 
+// ---- Buffered-GC-root (StarTask) record-time tracer ----
+// G1 wraps the non-heap strong-root scan in a BufferingOopClosure: do_oop_work
+// only records the SLOT address into a StarTask buffer, and the real closure
+// (copy_to_survivor_space) runs later at flush time, so a crash at flush cannot
+// say which root or walk produced the bad value.  This tracer hooks the record
+// point: for every slot about to be buffered it logs the slot address, the raw
+// reference, its alignment, the decoded klass and -- when the value is misaligned
+// -- the nearest plausible object base below it, which proves the slot holds an
+// interior (derived) pointer rooted as an exact oop rather than an object start.
+// Gated on the YuhuStarRootFile ccstr path flag: ON when set, no trace (and no
+// file opened) when unset; kept in its own file so it never interleaves with the
+// verify_oop / monitor / stack-map traces.  Reads are confined to addresses the
+// heap reports as reserved, so a garbage root can never fault this tracer.
+static FILE* yuhu_star_root_log = NULL;
+static int yuhu_star_root_log_opened = 0;
+static void yuhu_star_root_log_init() {
+    if (!yuhu_star_root_log_opened) {
+        yuhu_star_root_log_opened = 1;
+        if (YuhuStarRootFile != NULL) {
+            yuhu_star_root_log = fopen(YuhuStarRootFile, "a");
+        }
+    }
+}
+
+void yuhu_trace_star_root(const void* slot, uintptr_t raw, bool is_narrow) {
+    yuhu_star_root_log_init();
+    if (!yuhu_star_root_log) {
+        return;
+    }
+    CollectedHeap* heap = Universe::heap();
+    if (heap == NULL) {
+        return;
+    }
+
+    uintptr_t obj = raw;
+    if (is_narrow) {
+        obj = (uintptr_t)Universe::narrow_oop_base() + (raw << Universe::narrow_oop_shift());
+    }
+
+    uintptr_t align = obj & ((uintptr_t)MinObjAlignmentInBytes - 1);
+    bool in_heap = (obj != 0) && heap->is_in_reserved((void*)obj);
+
+    // Decode the compressed klass only when obj is an aligned, readable heap
+    // address; never deref an arbitrary value.
+    uintptr_t klass = 0;
+    bool klass_decoded = false;
+    if (in_heap && align == 0) {
+        uint32_t nk = *(uint32_t*)((address)obj + oopDesc::klass_offset_in_bytes());
+        klass = (uintptr_t)Universe::narrow_klass_base() + ((uintptr_t)nk << Universe::narrow_klass_shift());
+        klass_decoded = true;
+    }
+
+    // Misaligned root: search the nearest 8-aligned base below obj whose header
+    // is plausible (mark outside the heap, klass decodes inside it).  If found,
+    // obj is an interior pointer into that live object (e.g. base+0xc).
+    uintptr_t base = 0;
+    uintptr_t off = 0;
+    bool interior = false;
+    if (align != 0) {
+        uintptr_t start = obj - align;
+        for (int k = 0; k < 32; k++) {
+            uintptr_t b = start - (uintptr_t)(k * MinObjAlignmentInBytes);
+            if (b < (uintptr_t)MinObjAlignmentInBytes || !heap->is_in_reserved((void*)b)) {
+                continue;
+            }
+            uintptr_t mark = *(uintptr_t*)b;
+            uint32_t nk = *(uint32_t*)(b + oopDesc::klass_offset_in_bytes());
+            uintptr_t ck = (uintptr_t)Universe::narrow_klass_base() + ((uintptr_t)nk << Universe::narrow_klass_shift());
+            if (mark != 0 && !heap->is_in_reserved((void*)mark) &&
+                ck != 0 && heap->is_in_reserved((void*)ck)) {
+                base = b;
+                off = obj - b;
+                interior = true;
+                break;
+            }
+        }
+    }
+
+    fprintf(yuhu_star_root_log,
+            "[yuhu-starroot] slot=%p raw=0x%016lx narrow=%d obj=0x%016lx align=%lu in_heap=%d "
+            "klass=0x%016lx klass_decoded=%d interior=%d base=0x%016lx off=%lu\n",
+            slot, (unsigned long)raw, (int)is_narrow, (unsigned long)obj,
+            (unsigned long)align, (int)in_heap, (unsigned long)klass,
+            (int)klass_decoded, (int)interior, (unsigned long)base, (unsigned long)off);
+    fflush(yuhu_star_root_log);
+    if (interior) {
+        assert(true, "just checking");
+    }
+}
+
 void YuhuRuntime::gc_safepoint_poll(JavaThread* thread) {
     if (SafepointSynchronize::do_call_back()) {
         SafepointSynchronize::block(thread);

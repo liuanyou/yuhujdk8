@@ -1542,6 +1542,15 @@ void YuhuCompiler::compile_method(ciEnv*    env,
   // This allows the JITLink plugin to extract virtual address mappings
   recorder->embed_call_site_metadata();
 
+  // Encode the compilation level as a module flag so runGCPasses() -- which
+  // runs later from inside the ORC materialization callback, when ciEnv is
+  // gone -- can decide whether to apply tier-6-only loop optimizations.
+  // CompLevel_yuhu_optimized = 6 (globalDefinitions.hpp).
+  function->getParent()->addModuleFlag(
+      llvm::Module::Override,
+      "yuhu-comp-level",
+      (uint32_t)env->comp_level());
+
   // Generate native code.  It's unpleasant that we have to drop into
   // the VM to do this -- it blocks safepoints -- but I can't see any
   // other way to handle the locking.
