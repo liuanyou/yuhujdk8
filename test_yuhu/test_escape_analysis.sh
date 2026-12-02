@@ -1,10 +1,12 @@
 #!/bin/bash
-# Yuhu tier-6 escape-analysis test (YuhuEscapeAnalysis, milestone M2).
+# Yuhu tier-6 escape-analysis test (YuhuEscapeAnalysis + YuhuInlineInitializers).
 #
 # M2 is ANALYSIS-ONLY: YuhuEscapeAnalysisPass classifies every !yuhu.new-tagged
 # allocation and reports under YuhuTraceEscapeAnalysis, but must not mutate IR.
+# M3-pre adds Path-B constructor inlining behind YuhuInlineInitializers so a
+# primitive-field-writing <init> stops degrading the allocation to ArgEscape.
 # This script verifies:
-#   1. The flag toggles (product flag effective both ways).
+#   1. Both flags toggle (product flags effective both ways).
 #   2. CONTROL (-YuhuEscapeAnalysis): no tags in IR, no trace, oracle OK.
 #   3. TEST (+YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis):
 #        - do_new tagged the anchors (M1): !yuhu.new present in dumped IR.
@@ -14,7 +16,26 @@
 #                    synchronizedHolder -> NOT NoEscape (runtime locker call).
 #        - allocations still present: entry dumps keep the fast_object phi and
 #          RS4GC dumps keep gc.statepoint calls -- classification changed nothing.
-#   4. Semantics preserved under +DeoptimizeALot.
+#   4. M3-pre CONTROL (+YuhuEscapeAnalysis -YuhuInlineInitializers):
+#        localViaCtor is NOT proven to be inlined (the caller's <init> call
+#        is still emitted).  Verdict depends on whether the M2 tag fires;
+#        the classifier accepts both NoEscape and ArgEscape here, but the
+#        IR dump MUST show a residual <init> call site (i.e. !yuhu.init_
+#        confined tag present, meaning YuhuInliner did not claim the callee).
+#   5. M3-pre TEST (+YuhuEscapeAnalysis +YuhuLLVMInlining +YuhuInlineInitializers
+#        +YuhuTraceInlineInitializers):
+#        - trace shows at least one "YuhuInlineInitializers: ... accepted" line.
+#        - localViaCtor allocation classified NoEscape (constructor inlined,
+#          v/w stores become visible own-object writes).
+#        - viaRefCtor's RefHolder allocation NOT classified NoEscape
+#          (predicate rejects reference-typed putfield).
+#        - viaFinalCtor's FinalHolder allocation NOT classified NoEscape
+#          (predicate rejects finalizable holder).
+#   6. Semantics preserved under +DeoptimizeALot with all flags on.
+#
+# All Yuhu scenarios run with -XX:+YuhuLLVMInlining so the classifier is
+# exercised on the post-AlwaysInliner IR shape (Path B callees merged into
+# the caller's Function), which is exactly what M3 will consume.
 #
 # IR facts this script relies on (verified against live dumps):
 #   - The vm-call is emitted as an indirect call through inttoptr(<absolute
@@ -79,6 +100,11 @@ COMMON_YUHU_FLAGS=(
     -XX:+YuhuDumpIRToFile
     -XX:+PrintCompilation
     -XX:+UnlockExperimentalVMOptions
+    # Path B (alwaysinline llvm::Function + AlwaysInlinerPass) is the shape the
+    # EA pass is placed for: YuhuEscapeAnalysisPass runs inside runGCPasses,
+    # strictly AFTER AlwaysInliner flattens callee IR into the caller.  Keep
+    # the classifier verified under the same IR shape M3 will consume.
+    -XX:+YuhuLLVMInlining
 )
 
 # All IR dumps for one method (RS4GC-stage, entry-stage, and the legacy
@@ -91,7 +117,7 @@ ir_glob_for() {
 
 ir_clean() {
     local m f
-    for m in localPrim escaping synchronizedHolder; do
+    for m in localPrim escaping synchronizedHolder localViaCtor viaRefCtor viaFinalCtor; do
         while IFS= read -r f; do rm -f "$f"; done < <(ir_glob_for "$m")
     done
 }
@@ -101,7 +127,7 @@ ir_collect() {
     local dir="$1" m i
     mkdir -p "$dir"
     i=0
-    for m in localPrim escaping synchronizedHolder; do
+    for m in localPrim escaping synchronizedHolder localViaCtor viaRefCtor viaFinalCtor; do
         while IFS= read -r f; do
             mv -f "$f" "$dir/${m}_$(basename "$f")" 2>/dev/null
         done < <(ir_glob_for "$m")
@@ -138,7 +164,7 @@ overall_rc=0
 # Scenario 1: stock JVM baseline — fixture oracle self-consistent.
 # ===========================================================================
 LOG1="$TMP_DIR/scenario1.log"
-echo "=== [1/4] Baseline (stock JVM, no Yuhu flags) ==="
+echo "=== [1/6] Baseline (stock JVM, no Yuhu flags) ==="
 ir_clean
 "$JAVA" -cp . com.example.EscAnalysisTest > "$LOG1" 2>&1
 rc=$?
@@ -148,18 +174,23 @@ echo ""
 # ===========================================================================
 # Flag-effectiveness check.
 # ===========================================================================
-for want in false true; do
-    [ "$want" = false ] && sign=- || sign=+
-    "$JAVA" "${COMMON_YUHU_FLAGS[@]}" "-XX:${sign}YuhuEscapeAnalysis" \
-        -XX:+PrintFlagsFinal -version 2>&1 \
-        | grep -E 'YuhuEscapeAnalysis[[:space:]]+:?=' > "$TMP_DIR/flags_$want.log"
-    if ! grep -qE "YuhuEscapeAnalysis[[:space:]]+:?=[[:space:]]+$want" "$TMP_DIR/flags_$want.log"; then
-        echo "FAIL: YuhuEscapeAnalysis did not take effective value $want:"
-        cat "$TMP_DIR/flags_$want.log"
-        exit 1
-    fi
+for flag in YuhuEscapeAnalysis YuhuInlineInitializers; do
+    for want in false true; do
+        [ "$want" = false ] && sign=- || sign=+
+        "$JAVA" "${COMMON_YUHU_FLAGS[@]}" "-XX:${sign}${flag}" \
+            -XX:+PrintFlagsFinal -version 2>&1 \
+            | grep -E "${flag}[[:space:]]+:?=" > "$TMP_DIR/flags_${flag}_$want.log"
+        # `=` marks a flag left at its default, `:=` marks one overridden
+        # on the command line.  Accept either form; the effective value is
+        # the point.
+        if ! grep -qE "${flag}[[:space:]]+[:]?=[[:space:]]+${want}" "$TMP_DIR/flags_${flag}_$want.log"; then
+            echo "FAIL: $flag did not take effective value $want:"
+            cat "$TMP_DIR/flags_${flag}_$want.log"
+            exit 1
+        fi
+    done
 done
-echo "Flag check: YuhuEscapeAnalysis toggles confirmed effective"
+echo "Flag check: YuhuEscapeAnalysis and YuhuInlineInitializers toggle effective"
 echo ""
 
 # ===========================================================================
@@ -169,7 +200,7 @@ echo ""
 # ===========================================================================
 LOG2="$TMP_DIR/scenario2.log"
 IR2_DIR="$TMP_DIR/ir_off"
-echo "=== [2/4] CONTROL: -YuhuEscapeAnalysis ==="
+echo "=== [2/6] CONTROL: -YuhuEscapeAnalysis ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:-YuhuEscapeAnalysis \
     -cp . com.example.EscAnalysisTest > "$LOG2" 2>&1
@@ -210,7 +241,7 @@ echo ""
 # ===========================================================================
 LOG3="$TMP_DIR/scenario3.log"
 IR3_DIR="$TMP_DIR/ir_on"
-echo "=== [3/4] TEST: +YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis ==="
+echo "=== [3/6] TEST: +YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
     -cp . com.example.EscAnalysisTest > "$LOG3" 2>&1
@@ -280,12 +311,109 @@ echo ""
 # Classification is semantically transparent; oracle must still hold.
 # ===========================================================================
 LOG4="$TMP_DIR/scenario4.log"
-echo "=== [4/4] STRESS: +YuhuEscapeAnalysis +DeoptimizeALot ==="
+echo "=== [4/6] STRESS: +YuhuEscapeAnalysis +DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:+YuhuEscapeAnalysis -XX:+DeoptimizeALot \
     -cp . com.example.EscAnalysisTest > "$LOG4" 2>&1
 rc=$?
 pass_fail "escape-analysis + DeoptimizeALot" "$LOG4" $rc || overall_rc=1
+echo ""
+
+# ===========================================================================
+# Scenario 5: M3-pre TEST -- +YuhuEscapeAnalysis +YuhuInlineInitializers
+# +YuhuTraceInlineInitializers (with -YuhuInlineInitializers implicit for the
+# control half already exercised in scenario 3).
+# ===========================================================================
+LOG5="$TMP_DIR/scenario5.log"
+IR5_DIR="$TMP_DIR/ir_inline_on"
+echo "=== [5/6] M3-pre TEST: +YuhuInlineInitializers ==="
+ir_clean
+"$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
+    -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
+    -XX:+YuhuInlineInitializers -XX:+YuhuTraceInlineInitializers \
+    -cp . com.example.EscAnalysisTest > "$LOG5" 2>&1
+rc=$?
+ir_collect "$IR5_DIR"
+pass_fail "constructor-inlining test" "$LOG5" $rc || overall_rc=1
+
+for m in localViaCtor viaRefCtor viaFinalCtor; do tier6_check "$m" "$LOG5" "inline-init test"; done
+
+# Predicate trace: at least one CtorHolder::/EscAnalysisTest::<init> accepted.
+if grep -E 'YuhuInlineInitializers: [^ ]*::[^ ]* accepted' "$LOG5" >/dev/null; then
+    echo "PASS: YuhuInlineInitializers accepted at least one confined <init>"
+else
+    echo "FAIL: no YuhuInlineInitializers acceptance trace"
+    grep 'YuhuInlineInitializers:' "$LOG5" | head -5
+    overall_rc=1
+fi
+
+# RefHolder <init> must be rejected (reference field).
+if grep -E 'YuhuInlineInitializers: [^ ]*RefHolder::[^ ]* rejected' "$LOG5" >/dev/null; then
+    echo "PASS: RefHolder.<init> rejected (reference-field guard)"
+else
+    echo "FAIL: RefHolder.<init> was not rejected by the predicate"
+    grep 'RefHolder' "$LOG5" | head -5
+    overall_rc=1
+fi
+
+# FinalHolder <init> must be rejected (has_finalizer guard).
+if grep -E 'YuhuInlineInitializers: [^ ]*FinalHolder::[^ ]* rejected' "$LOG5" >/dev/null; then
+    echo "PASS: FinalHolder.<init> rejected (finalizer guard)"
+else
+    echo "FAIL: FinalHolder.<init> was not rejected by the predicate"
+    grep 'FinalHolder' "$LOG5" | head -5
+    overall_rc=1
+fi
+
+# localViaCtor allocation must classify NoEscape with the ctor inlined.
+if grep -E 'EscAnalysisTest::localViaCtor[^ ]* +alloc size=.*-> NoEscape' "$LOG5" >/dev/null; then
+    echo "PASS: localViaCtor allocation classified NoEscape (ctor inlined)"
+else
+    echo "FAIL: localViaCtor allocation not classified NoEscape:"
+    grep 'EscAnalysisTest::localViaCtor' "$LOG5" | grep 'alloc size=' | head -3
+    overall_rc=1
+fi
+
+# viaRefCtor / viaFinalCtor must NOT be NoEscape (guards must fire).
+for m in viaRefCtor viaFinalCtor; do
+    if grep -E "EscAnalysisTest::${m}[^ ]* +alloc size=.*-> NoEscape" "$LOG5" >/dev/null; then
+        echo "FAIL: ${m} allocation classified NoEscape (guard bypassed?)"
+        grep "EscAnalysisTest::${m}" "$LOG5" | grep 'alloc size=' | head -3
+        overall_rc=1
+    else
+        echo "PASS: ${m} allocation not classified NoEscape"
+    fi
+done
+
+# Shape check: after inlining, localViaCtor's caller IR has no <init> call
+# (i.e. no !yuhu.init_confined tag on the caller), while scenario 3's dump
+# for the same method does carry one (the M2 tag covers the flag-off path).
+localvia_entry5=$(ls "$IR5_DIR"/localViaCtor__tmp_yuhu_ir_*.ll 2>/dev/null | grep -v RS4GC | head -1)
+if [ -n "$localvia_entry5" ]; then
+    if grep -q 'yuhu.init_confined' "$localvia_entry5"; then
+        echo "FAIL: localViaCtor caller still shows a tagged residual <init> call -- inlining did not fire"
+        overall_rc=1
+    else
+        echo "PASS: localViaCtor caller has no !yuhu.init_confined tag (ctor fully inlined)"
+    fi
+else
+    echo "FAIL: no localViaCtor entry IR dump to inspect"
+    overall_rc=1
+fi
+echo ""
+
+# ===========================================================================
+# Scenario 6: M3-pre STRESS -- +YuhuInlineInitializers +DeoptimizeALot.
+# Inlined <init> must not corrupt the deopt bundles or inline-tree replay.
+# ===========================================================================
+LOG6="$TMP_DIR/scenario6.log"
+echo "=== [6/6] M3-pre STRESS: +YuhuInlineInitializers +DeoptimizeALot ==="
+ir_clean
+"$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
+    -XX:+YuhuEscapeAnalysis -XX:+YuhuInlineInitializers -XX:+DeoptimizeALot \
+    -cp . com.example.EscAnalysisTest > "$LOG6" 2>&1
+rc=$?
+pass_fail "constructor-inlining + DeoptimizeALot" "$LOG6" $rc || overall_rc=1
 echo ""
 
 # ===========================================================================

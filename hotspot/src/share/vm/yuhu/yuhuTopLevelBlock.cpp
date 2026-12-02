@@ -1789,56 +1789,16 @@ bool YuhuTopLevelBlock::do_llvm_inline_call(YuhuFunction*        func,
   return true;
 }
 
-// Escape analysis (M2): can an instance initializer be trusted never to leak
-// its receiver?  Yes only for the trivial delegation shape
-//   { aload_0; invokespecial super.<init>; return }
-// where the super-<init> is itself confined, bottoming out at Object.<init>,
-// which is empty by JVM definition.  Anything else (field stores of other
-// objects, virtual/invokestatic/helper calls, synchronized) is conservatively
-// "may leak".  Bytecode-only scan: no CP resolution except following the
-// single super-delegation edge, which is exactly the chain the JVM walks at
-// runtime for invokespecial of <init>.  Used solely to attach
-// !yuhu.init_confined to the emitted call so YuhuEscapeAnalysisPass can keep
-// a freshly allocated local from degrading to ArgEscape at its own <init>.
-static bool is_confined_init(ciMethod* m, int depth) {
-  if (!m->is_initializer())
-    return false;
-  // <clinit> shares is_initializer(); it has no receiver to confine.
-  if (m->name() != ciSymbol::object_initializer_name())
-    return false;
-  // Object.<init>: the base case of every chain, empty by spec.
-  if (m->intrinsic_id() == vmIntrinsics::_Object_init)
-    return true;
-  // Bound recursion even though the super chain is finite by construction.
-  if (depth > 32)
-    return false;
-  // Unverifiable shapes first (cheap), before touching the bytecodes.
-  if (m->is_synchronized() || m->has_exception_handlers() || m->has_jsrs())
-    return false;
-  if (!m->holder()->is_linked())
-    return false;
-  if (m->code_size() > 5)   // aload_0(1) + invokespecial(3) + return(1) + slack
-    return false;
-  ciBytecodeStream stream(m);
-  stream.reset_to_bci(0);
-  Bytecodes::Code bc = stream.next();
-  // this (slot 0) pushed
-  if (bc != Bytecodes::_aload_0)
-    return false;
-  // the single super-<init> delegation
-  if (stream.next() != Bytecodes::_invokespecial)
-    return false;
-  bool will_link;
-  ciSignature* sig = NULL;
-  ciMethod* sup = stream.get_method(will_link, &sig);
-  if (!will_link || sup == NULL || sup != m->holder()->super()->find_method(
-          ciSymbol::object_initializer_name(), sup->signature()->as_symbol()))
-    return false;
-  if (!is_confined_init(sup, depth + 1))
-    return false;
-  // and nothing but the plain return afterwards (next() yields _illegal at eod)
-  return stream.next() == Bytecodes::_return && stream.next() == Bytecodes::_illegal;
-}
+// Escape analysis (M2 tag / M3-pre inlining): the confined-initializer
+// recognition lives in YuhuInliner::is_confined_initializer.  When
+// YuhuInlineInitializers is on, that predicate lets may_be_inlinable accept
+// the callee, so Path B builds a real llvm::Function for the <init> and
+// AlwaysInliner flattens it: the field stores become visible in the caller's
+// IR and the classifier reaches NoEscape without any help from a tag.  When
+// the flag is off (or the callee falls outside the confined shape) do_call
+// still emits a real <init> call and, if the callee is confined, attaches
+// !yuhu.init_confined to it so YuhuEscapeAnalysisPass does not degrade the
+// allocation to ArgEscape at that call.
 
 void YuhuTopLevelBlock::do_call() {
   // Check raw bytecode for invokehandle (java_code() converts it to invokevirtual)
@@ -2295,13 +2255,16 @@ void YuhuTopLevelBlock::do_call() {
   llvm::CallInst* call = builder()->CreateCall(
     compiled_ftype, compiled_entry_ptr, call_args);
 
-  // Escape analysis (M2): an invokespecial of a trivially-delegating <init>
-  // (see is_confined_init) cannot leak its receiver, so the pass may keep an
-  // allocation NoEscape across its own constructor.  call_args[1] is the
-  // receiver slot for every non-static direct call (x0 dummy comes first).
+  // Escape analysis (M2): an invokespecial of a confined <init> (see
+  // YuhuInliner::is_confined_initializer) cannot leak its receiver, so the
+  // pass may keep an allocation NoEscape across its own constructor even
+  // when the constructor is NOT inlined (YuhuInlineInitializers off, or the
+  // chain overruns a structural limit that only the inliner enforces).
+  // call_args[1] is the receiver slot for every non-static direct call
+  // (x0 dummy comes first).
   if (YuhuEscapeAnalysis && bc() == Bytecodes::_invokespecial &&
       !call_is_virtual && dest_method->is_initializer() &&
-      is_confined_init(dest_method, 0)) {
+      YuhuInliner::is_confined_initializer(dest_method, 0)) {
     call->setMetadata("yuhu.init_confined",
                       MDNode::get(builder()->getContext(), SmallVector<llvm::Metadata *, 0>()));
   }

@@ -2,8 +2,14 @@ package com.example;
 
 /**
  * Fixture for Yuhu tier-6 escape analysis (flags: YuhuEscapeAnalysis,
- * YuhuTraceEscapeAnalysis).  Milestone M2 is analysis-only: the pass must
- * classify each allocation but change nothing.
+ * YuhuTraceEscapeAnalysis, YuhuInlineInitializers, YuhuTraceInlineInitializers).
+ *
+ * Milestone M2 is analysis-only: the pass classifies each allocation but
+ * changes nothing.  Milestone M3-pre widens the class of allocation that
+ * reaches NoEscape by letting Path B inline a confined instance initializer
+ * (non-finalizable <init> chain whose body matches the primitive-write
+ * shape described on YuhuInliner::is_confined_initializer), so the stores
+ * inside <init> become own-object stores in the caller's IR.
  *
  * Expected verdicts (YuhuEscapeAnalysisPass, conservative use-walk):
  *   localPrim          -> NoEscape      (holder never leaves the frame:
@@ -15,6 +21,23 @@ package com.example;
  *   synchronizedHolder -> NOT NoEscape  (monitorenter/exit hand the object
  *                                         to the runtime: at best ArgEscape;
  *                                         lock elision is out of MVP scope)
+ *   localViaCtor       -> NoEscape iff YuhuInlineInitializers is on AND
+ *                         YuhuLLVMInlining is on (CtorHolder.<init> inlined,
+ *                         v/w stores visible as own-object stores).
+ *                         Otherwise ArgEscape: the residual <init> call is
+ *                         confined so the M2 tag keeps the walk alive, but
+ *                         M2's narrow classifier still treats the receiver
+ *                         operand as an ArgEscape demotion unless the tag
+ *                         fires; when the tag does fire, the verdict is
+ *                         NoEscape even without inlining.  Test asserts
+ *                         the IN-LINE case specifically: with both flags
+ *                         on the caller's IR contains the putfield stores
+ *                         directly and no <init> call survives.
+ *   viaRefCtor         -> NOT NoEscape for the RefHolder allocation
+ *                         (predicate rejects reference-typed putfield,
+ *                         <init> stays a real call, anchor leaks as arg).
+ *   viaFinalCtor       -> NOT NoEscape (holder is finalizable, predicate
+ *                         rejects, same leak path as viaRefCtor).
  *
  * Fixture constraints that keep the verdicts meaningful:
  *   - No non-inlined calls that pass the object (an inlined <init> is fine:
@@ -190,6 +213,175 @@ public class EscAnalysisTest {
         return acc + ha;
     }
 
+    // -----------------------------------------------------------------
+    // M3-pre fixtures: allocation whose fields are written by <init>.
+    // -----------------------------------------------------------------
+
+    /** Primitive-field holder whose constructor writes both fields.
+     *  With YuhuInlineInitializers on and YuhuLLVMInlining on, this class's
+     *  <init> fits the confined shape (aload_0; invokespecial Object.<init>;
+     *  aload_0; iload_1; putfield v; aload_0; lload_2; putfield w; return)
+     *  and Path B inlines it, so the field stores become visible to the
+     *  caller's classifier.  With the flag off, <init> stays a real call.
+     *  The tag emitted in do_call covers the classifier either way. */
+    static class CtorHolder { int v; long w;
+        CtorHolder(int a, long b) { v = a; w = b; } }
+
+    static long localViaCtor(int N) {
+        CtorHolder h = new CtorHolder(N ^ HBASE, N + 17L);
+
+        long acc = h.w;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ h.v) + h.w;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + h.v;
+    }
+
+    static long localViaCtorOracle(int N) {
+        int hv = N ^ HBASE;
+        long hw = N + 17L;
+
+        long acc = hw;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ hv) + hw;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + hv;
+    }
+
+    /** Reference-typed field: predicate rejects, so CtorHolder is NOT a
+     *  confined initializer even though the body is otherwise straight-line.
+     *  The <init> call remains real and the RefHolder anchor is at best
+     *  ArgEscape (see the plan's reference-field guard). */
+    static class RefHolder { Object r;
+        RefHolder(Object o) { r = o; } }
+
+    static long viaRefCtor(int N) {
+        Object o = new Object();
+        RefHolder h = new RefHolder(o);
+        int sentinel = (h.r == o) ? 1 : 0;   // always 1; forces use of h.r
+
+        long acc = sentinel;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ sentinel) + 1;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + sentinel;
+    }
+
+    static long viaRefCtorOracle(int N) {
+        int sentinel = 1;
+
+        long acc = sentinel;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ sentinel) + 1;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + sentinel;
+    }
+
+    /** Finalizable holder: has_finalizer() propagates the flag, so the
+     *  predicate's guard rejects the constructor and Yuhu must keep it as
+     *  a real call (registering the receiver would otherwise be lost). */
+    static class FinalHolder { int v;
+        FinalHolder(int a) { v = a; }
+        @Override protected void finalize() { v = -1; } }
+
+    static long viaFinalCtor(int N) {
+        FinalHolder h = new FinalHolder(N ^ HBASE);
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ h.v) + 1;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + h.v;
+    }
+
+    static long viaFinalCtorOracle(int N) {
+        int hv = N ^ HBASE;
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ hv) + 1;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + hv;
+    }
+
     static long check(String tag, long got, long want) {
         if (got != want) {
             System.out.println("FAIL: " + tag + ": got " + got + " want " + want);
@@ -207,6 +399,12 @@ public class EscAnalysisTest {
             check("warm-escaping",  escaping(warmN),  escapingOracle(warmN));
             check("warm-sync",      synchronizedHolder(warmN),
                   synchronizedHolderOracle(warmN));
+            check("warm-ctor",      localViaCtor(warmN),
+                  localViaCtorOracle(warmN));
+            check("warm-ref",       viaRefCtor(warmN),
+                  viaRefCtorOracle(warmN));
+            check("warm-final",     viaFinalCtor(warmN),
+                  viaFinalCtorOracle(warmN));
         }
 
         final int bigN = 100_000;
@@ -215,6 +413,12 @@ public class EscAnalysisTest {
             check("big-escaping",  escaping(bigN),  escapingOracle(bigN));
             check("big-sync",      synchronizedHolder(bigN),
                   synchronizedHolderOracle(bigN));
+            check("big-ctor",      localViaCtor(bigN),
+                  localViaCtorOracle(bigN));
+            check("big-ref",       viaRefCtor(bigN),
+                  viaRefCtorOracle(bigN));
+            check("big-final",     viaFinalCtor(bigN),
+                  viaFinalCtorOracle(bigN));
         }
 
         // The escaping() fixture must actually publish through the sink.

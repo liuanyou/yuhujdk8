@@ -128,6 +128,26 @@
           "Print per-method, per-allocation escape-analysis verdicts and the "   \
           "first escape reason when YuhuEscapeAnalysis is on.")                 \
                                                                               \
+  /* escape analysis: constructor inlining (M3-pre) */                        \
+  product(bool, YuhuInlineInitializers, false,                                \
+          "When on, may_be_inlinable accepts an instance initializer whose "   \
+          "chain terminates at Object.<init> AND whose body fits the confined "  \
+          "shape (aload_0; invokespecial super.<init>; {aload_0; primitive "      \
+          "push; putfield primitive field}*; return) on a non-finalizable "      \
+          "holder.  Path B claims such callees; the stores inside <init> "       \
+          "become own-object stores in the caller after AlwaysInliner, so "      \
+          "YuhuEscapeAnalysisPass can classify the allocation NoEscape instead " \
+          "of degrading it to ArgEscape at the residual <init> call.  Off by "   \
+          "default: requires YuhuLLVMInlining to have any observable effect "    \
+          "because Path A's is_inlinable still rejects invokes, so a confined "  \
+          "initializer without YuhuLLVMInlining stays a real call and keeps "    \
+          "relying on the M2 !yuhu.init_confined metadata tag.")                \
+                                                                              \
+  develop(bool, YuhuTraceInlineInitializers, false,                           \
+          "Print per-candidate decisions of YuhuInliner::is_confined_"           \
+          "initializer and whether may_be_inlinable accepted it under "         \
+          "YuhuInlineInitializers.")                                            \
+                                                                              \
   product(ccstr, YuhuOptimizationLevel, "Default",                           \
           "The optimization level passed to LLVM, possible values: None, Less, Default and Agressive") \
                                                                               \

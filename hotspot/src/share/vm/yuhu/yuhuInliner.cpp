@@ -193,6 +193,267 @@ class YuhuInlinerHelper : public StackObj {
   }
 };
 
+// M3-pre (escape analysis): the confined-initializer predicate.
+//
+// A primitive-push is any opcode that leaves exactly one non-reference value
+// on the operand stack without any side effect.  The predicate accepts one
+// of these between an {aload_0} and a {putfield} whose resolved field is
+// primitive.  Anything else (getfield, arithmetic, arrayload, another
+// reference push, invoke, branch) is a shape the classifier cannot reason
+// about, so it must reject.  Constants that would push a reference (aconst_
+// null) or a class/method-type ldc are rejected here or by the putfield
+// primitive-type check; we conservatively reject aconst_null because it is a
+// reference and we do not track whether it might reach the field write.
+static bool is_primitive_push_opcode(Bytecodes::Code bc) {
+  switch (bc) {
+    case Bytecodes::_bipush:
+    case Bytecodes::_sipush:
+    case Bytecodes::_ldc:
+    case Bytecodes::_ldc_w:
+    case Bytecodes::_ldc2_w:
+    case Bytecodes::_iconst_m1:
+    case Bytecodes::_iconst_0:
+    case Bytecodes::_iconst_1:
+    case Bytecodes::_iconst_2:
+    case Bytecodes::_iconst_3:
+    case Bytecodes::_iconst_4:
+    case Bytecodes::_iconst_5:
+    case Bytecodes::_lconst_0:
+    case Bytecodes::_lconst_1:
+    case Bytecodes::_fconst_0:
+    case Bytecodes::_fconst_1:
+    case Bytecodes::_fconst_2:
+    case Bytecodes::_dconst_0:
+    case Bytecodes::_dconst_1:
+    case Bytecodes::_iload_0:
+    case Bytecodes::_iload_1:
+    case Bytecodes::_iload_2:
+    case Bytecodes::_iload_3:
+    case Bytecodes::_lload_0:
+    case Bytecodes::_lload_1:
+    case Bytecodes::_lload_2:
+    case Bytecodes::_lload_3:
+    case Bytecodes::_fload_0:
+    case Bytecodes::_fload_1:
+    case Bytecodes::_fload_2:
+    case Bytecodes::_fload_3:
+    case Bytecodes::_dload_0:
+    case Bytecodes::_dload_1:
+    case Bytecodes::_dload_2:
+    case Bytecodes::_dload_3:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Public: see yuhuInliner.hpp for the full contract.
+//
+// Accepted shape (strictly linear -- no branches, no helpers, no side-
+// effecting bytecode other than the super-delegation and the bounded set
+// of own-primitive-field writes):
+//
+//   aload_0
+//   invokespecial <super>.<init>          // recursively confined
+//   ( aload_0; PRIMITIVE_PUSH; putfield primitive-field )*
+//   return
+//
+// The base case is Object.<init>: empty by JVM definition (the rewriter
+// inserts the RegisterFinalizersAtInit check around the classfile's
+// {aload_0; return}, but only when the holder is finalizable -- which the
+// has_finalizer guard above excludes for every ancestor as well).  Depth
+// counts the number of super-<init> links already accepted; callers pass
+// 0 for the topmost callee and the check against YuhuMaxInlineLevel keeps
+// the recursion honest even when the planner itself is not descending.
+bool YuhuInliner::is_confined_initializer(ciMethod* m, int depth) {
+  if (m == NULL) return false;
+  if (!m->is_initializer()) {
+    if (YuhuTraceInlineInitializers) {
+      tty->print_cr("YuhuInlineInitializers: %s::%s rejected (not initializer)",
+                    m->holder()->name()->as_utf8(), m->name()->as_utf8());
+    }
+    return false;
+  }
+  // <clinit> shares is_initializer(); it has no receiver to confine.
+  if (m->name() != ciSymbol::object_initializer_name()) {
+    if (YuhuTraceInlineInitializers) {
+      tty->print_cr("YuhuInlineInitializers: %s::%s rejected (clinit, not init)",
+                    m->holder()->name()->as_utf8(), m->name()->as_utf8());
+    }
+    return false;
+  }
+  // Finalizer guard: a finalizable receiver's Object.<init> is not the JVM-
+  // spec empty method -- the rewriter rewrites it to a call to the runtime
+  // helper that registers the receiver on the finalizer queue.  That helper
+  // leaks the receiver, so we must not inline any <init> along such a chain.
+  // InstanceKlass::has_finalizer() propagates up the class hierarchy at
+  // class-load time, so one check on the holder covers every subclass in
+  // the chain too.
+  if (m->holder()->has_finalizer()) {
+    if (YuhuTraceInlineInitializers) {
+      tty->print_cr("YuhuInlineInitializers: %s::%s rejected (holder finalizable)",
+                    m->holder()->name()->as_utf8(), m->name()->as_utf8());
+    }
+    return false;
+  }
+  // Bound the recursion depth so a pathological super chain (or a mistake
+  // in the planner's depth accounting) cannot drive us past YuhuMaxInlineLevel.
+  if (depth > YuhuMaxInlineLevel) {
+    if (YuhuTraceInlineInitializers) {
+      tty->print_cr("YuhuInlineInitializers: %s::%s rejected (depth %d > %d)",
+                    m->holder()->name()->as_utf8(), m->name()->as_utf8(),
+                    depth, YuhuMaxInlineLevel);
+    }
+    return false;
+  }
+  // Base case: Object.<init> on a non-finalizable holder.  Empty by spec.
+  if (m->intrinsic_id() == vmIntrinsics::_Object_init) {
+    if (YuhuTraceInlineInitializers) {
+      tty->print_cr("YuhuInlineInitializers: Object.<init> accepted (base case, depth=%d)",
+                    depth);
+    }
+    return true;
+  }
+  // Structural refusals before touching the bytecodes.
+  if (m->is_synchronized() || m->has_monitor_bytecodes()) {
+    if (YuhuTraceInlineInitializers) {
+      tty->print_cr("YuhuInlineInitializers: %s::%s rejected (synchronized / monitors)",
+                    m->holder()->name()->as_utf8(), m->name()->as_utf8());
+    }
+    return false;
+  }
+  if (m->has_exception_handlers() || m->has_jsrs()) {
+    if (YuhuTraceInlineInitializers) {
+      tty->print_cr("YuhuInlineInitializers: %s::%s rejected (handlers / jsrs)",
+                    m->holder()->name()->as_utf8(), m->name()->as_utf8());
+    }
+    return false;
+  }
+  if (!m->holder()->is_linked()) {
+    if (YuhuTraceInlineInitializers) {
+      tty->print_cr("YuhuInlineInitializers: %s::%s rejected (holder not linked)",
+                    m->holder()->name()->as_utf8(), m->name()->as_utf8());
+    }
+    return false;
+  }
+  if (m->code_size() > YuhuMaxInlineSize) {
+    if (YuhuTraceInlineInitializers) {
+      tty->print_cr("YuhuInlineInitializers: %s::%s rejected (code_size %d > %d)",
+                    m->holder()->name()->as_utf8(), m->name()->as_utf8(),
+                    m->code_size(), YuhuMaxInlineSize);
+    }
+    return false;
+  }
+
+  ciBytecodeStream stream(m);
+  stream.reset_to_bci(0);
+
+  // Header: aload_0 (push this), then invokespecial of the direct super-
+  // class <init>.  The receiver operand for the super-call is the aload_0
+  // we just pushed, and the JVM's own resolution rule for invokespecial
+  // of <init> forces the target to be the direct super's <init> with the
+  // same name-and-sigma; anything else (this-class delegation, an <init>
+  // on an unrelated klass) is out of the confined shape.
+  if (stream.next() != Bytecodes::_aload_0) {
+    if (YuhuTraceInlineInitializers) {
+      tty->print_cr("YuhuInlineInitializers: %s::%s rejected (missing aload_0 header)",
+                    m->holder()->name()->as_utf8(), m->name()->as_utf8());
+    }
+    return false;
+  }
+  if (stream.next() != Bytecodes::_invokespecial) {
+    if (YuhuTraceInlineInitializers) {
+      tty->print_cr("YuhuInlineInitializers: %s::%s rejected (missing super <init>)",
+                    m->holder()->name()->as_utf8(), m->name()->as_utf8());
+    }
+    return false;
+  }
+  {
+    bool will_link;
+    ciSignature* sig = NULL;
+    ciMethod* sup = stream.get_method(will_link, &sig);
+    if (!will_link || sup == NULL || !sup->is_initializer() ||
+        sup->name() != ciSymbol::object_initializer_name()) {
+      if (YuhuTraceInlineInitializers) {
+        tty->print_cr("YuhuInlineInitializers: %s::%s rejected (super <init> unresolved)",
+                      m->holder()->name()->as_utf8(), m->name()->as_utf8());
+      }
+      return false;
+    }
+    ciInstanceKlass* super_klass = m->holder()->super();
+    if (super_klass == NULL ||
+        sup != super_klass->find_method(ciSymbol::object_initializer_name(),
+                                        sup->signature()->as_symbol())) {
+      if (YuhuTraceInlineInitializers) {
+        tty->print_cr("YuhuInlineInitializers: %s::%s rejected (target is not direct super <init>)",
+                      m->holder()->name()->as_utf8(), m->name()->as_utf8());
+      }
+      return false;
+    }
+    if (!is_confined_initializer(sup, depth + 1)) {
+      // Recursive call already emitted the reason.
+      return false;
+    }
+  }
+
+  // Body: zero or more (aload_0; PRIMITIVE_PUSH; putfield) triples followed
+  // by a single plain return.  getfield, putstatic, invokevirtual, array
+  // access, arithmetic, conversion, control flow, jsr/ret, new*, athrow,
+  // monitorenter/exit are all outside this whitelist and reject.
+  int writes = 0;
+  for (;;) {
+    Bytecodes::Code bc = stream.next();
+    if (bc == Bytecodes::_return) break;
+    if (bc != Bytecodes::_aload_0) {
+      if (YuhuTraceInlineInitializers) {
+        tty->print_cr("YuhuInlineInitializers: %s::%s rejected (body opcode %d, expected aload_0/return)",
+                      m->holder()->name()->as_utf8(), m->name()->as_utf8(), (int)bc);
+      }
+      return false;
+    }
+    Bytecodes::Code push = stream.next();
+    if (!is_primitive_push_opcode(push)) {
+      if (YuhuTraceInlineInitializers) {
+        tty->print_cr("YuhuInlineInitializers: %s::%s rejected (non-primitive push opcode %d)",
+                      m->holder()->name()->as_utf8(), m->name()->as_utf8(), (int)push);
+      }
+      return false;
+    }
+    if (stream.next() != Bytecodes::_putfield) {
+      if (YuhuTraceInlineInitializers) {
+        tty->print_cr("YuhuInlineInitializers: %s::%s rejected (missing putfield after push)",
+                      m->holder()->name()->as_utf8(), m->name()->as_utf8());
+      }
+      return false;
+    }
+    bool will_link;
+    ciField* f = stream.get_field(will_link);
+    if (!will_link || f == NULL || f->is_static() ||
+        !f->type()->is_primitive_type()) {
+      if (YuhuTraceInlineInitializers) {
+        tty->print_cr("YuhuInlineInitializers: %s::%s rejected (putfield target not a primitive instance field)",
+                      m->holder()->name()->as_utf8(), m->name()->as_utf8());
+      }
+      return false;
+    }
+    writes++;
+  }
+  // Nothing must remain after the trailing return.
+  if (stream.next() != Bytecodes::_illegal) {
+    if (YuhuTraceInlineInitializers) {
+      tty->print_cr("YuhuInlineInitializers: %s::%s rejected (bytecode after return)",
+                    m->holder()->name()->as_utf8(), m->name()->as_utf8());
+    }
+    return false;
+  }
+  if (YuhuTraceInlineInitializers) {
+    tty->print_cr("YuhuInlineInitializers: %s::%s accepted (depth=%d, primitive writes=%d)",
+                  m->holder()->name()->as_utf8(), m->name()->as_utf8(),
+                  depth, writes);
+  }
+  return true;
+}
+
 // Quick checks so we can bail out before doing too much
 bool YuhuInliner::may_be_inlinable(ciMethod *target, bool allow_exception_handlers, bool allow_monitors) {
   // Guard against triggering constant-pool resolution on a klass that
@@ -267,13 +528,42 @@ bool YuhuInliner::may_be_inlinable(ciMethod *target, bool allow_exception_handle
   // eventually call Object.<init> which we can't inline.
   // Note that this catches <clinit> too, but why would
   // we be compiling that?
-  if (target->is_initializer())
-    return false;
+  //
+  // M3-pre: YuhuInlineInitializers opens an exception for a confined
+  // initializer -- a non-finalizable <init> chain that fits the shape
+  // described on YuhuInliner::is_confined_initializer.  Path A's is_inlinable
+  // still rejects any callee containing an invoke, so the relaxation only
+  // has an observable effect when Path B runs (YuhuLLVMInlining on).  The
+  // M2 !yuhu.init_confined builder tag stays for the flag-off case, so
+  // classifier semantics are unchanged when the new flag is off.
+  if (target->is_initializer()) {
+    if (!(YuhuInlineInitializers && is_confined_initializer(target))) {
+      if (YuhuTraceInlineInitializers) {
+        tty->print_cr("YuhuInlineInitializers: may_be_inlinable rejects initializer %s::%s (flag=%d)",
+                      target->holder()->name()->as_utf8(), target->name()->as_utf8(),
+                      YuhuInlineInitializers ? 1 : 0);
+      }
+      return false;
+    }
+  }
 
   // Mustn't inline Object.<init>
   // Should be caught by the above, but just in case...
-  if (target->intrinsic_id() == vmIntrinsics::_Object_init)
-    return false;
+  // M3-pre: with YuhuInlineInitializers on AND a non-finalizable holder,
+  // Object.<init> is a trivial {aload_0; return} body that inlines to a
+  // no-op; when RegisterFinalizersAtInit is in effect the rewriter would
+  // have inserted a helper call that we must not skip, so keep the refusal
+  // for any finalizable klass (has_finalizer propagates up the chain).
+  if (target->intrinsic_id() == vmIntrinsics::_Object_init) {
+    if (!(YuhuInlineInitializers && !target->holder()->has_finalizer())) {
+      if (YuhuTraceInlineInitializers) {
+        tty->print_cr("YuhuInlineInitializers: may_be_inlinable rejects Object.<init> (flag_off=%d, finalizable=%d)",
+                      YuhuInlineInitializers ? 0 : 1,
+                      target->holder()->has_finalizer() ? 1 : 0);
+      }
+      return false;
+    }
+  }
 
   return true;
 }

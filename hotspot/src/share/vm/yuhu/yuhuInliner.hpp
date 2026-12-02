@@ -116,6 +116,25 @@ class YuhuInliner : public AllStatic {
   // YuhuTopLevelBlock::do_call.  Defaulted to null so all existing callers
   // keep the needs_path_b behaviour.
   static bool is_llvm_inlineable(ciMethod* target, ciKlass* guard_klass = NULL);
+
+  // M3-pre (escape analysis): can an instance initializer be trusted never
+  // to leak its receiver?  Returns true if the method is a non-finalizable
+  // <init> whose body fits the confined shape (aload_0; invokespecial
+  // super.<init>; {aload_0; primitive push; putfield primitive field}*;
+  // return) and the super-<init> recursively satisfies the same predicate,
+  // terminating at Object.<init>.  The result gates may_be_inlinable's
+  // relaxation of its is_initializer / _Object_init refusals under
+  // YuhuInlineInitializers, and yuhuTopLevelBlock::do_call also consults
+  // it (via the legacy narrower case) to decide whether to attach
+  // !yuhu.init_confined metadata to a residual real <init> call so the
+  // escape-analysis classifier can keep an allocation NoEscape across it.
+  //
+  // This is a bounded syntactic scan of one method's bytecodes -- no
+  // ciTypeFlow, no CP resolution beyond the single super-<init> edge that
+  // the JVM itself would follow at runtime for an invokespecial of <init>.
+  // Depth counts how many super-<init> links have already been accepted;
+  // callers pass 0 for the topmost callee.
+  static bool is_confined_initializer(ciMethod* m, int depth = 0);
 };
 
 #endif // SHARE_VM_YUHU_YUHUINLINER_HPP
