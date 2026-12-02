@@ -114,6 +114,20 @@
           "header keeps it call-dead, restoring the safe pre-LICM behaviour "   \
           "while leaving every other LICM transformation intact.")              \
                                                                               \
+  /* escape analysis */                                                       \
+  product(bool, YuhuEscapeAnalysis, false,                                    \
+          "At the optimized tier, run a custom escape-analysis pass over the "  \
+          "post-inlining, pre-RS4GC IR to classify each 'new' allocation as "    \
+          "NoEscape / ArgEscape / GlobalEscape.  Currently reports the "         \
+          "classification only; it is the shared analysis that will gate the "   \
+          "later scalar-replacement transform turning non-escaping "             \
+          "primitive-field allocations into stack values so they never become "  \
+          "GC roots.  Off by default.")                                        \
+                                                                              \
+  develop(bool, YuhuTraceEscapeAnalysis, false,                               \
+          "Print per-method, per-allocation escape-analysis verdicts and the "   \
+          "first escape reason when YuhuEscapeAnalysis is on.")                 \
+                                                                              \
   product(ccstr, YuhuOptimizationLevel, "Default",                           \
           "The optimization level passed to LLVM, possible values: None, Less, Default and Agressive") \
                                                                               \

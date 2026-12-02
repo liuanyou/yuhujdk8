@@ -227,6 +227,7 @@ ifeq ($(USE_YUHU_COMPILER), true)
   CXXFLAGS/yuhuDebugInformationRecorder.o += -std=c++17 -Wno-reserved-user-defined-literal -Wno-format-nonliteral -Wno-error=format-nonliteral
   CXXFLAGS/yuhuRewriteStatepointsForGC.o += -std=c++17 -Wno-reserved-user-defined-literal -Wno-format-nonliteral -Wno-error=format-nonliteral
   CXXFLAGS/yuhuLICMSink.o += -std=c++17 -Wno-reserved-user-defined-literal -Wno-format-nonliteral -Wno-error=format-nonliteral
+  CXXFLAGS/yuhuEscapeAnalysis.o += -std=c++17 -Wno-reserved-user-defined-literal -Wno-format-nonliteral -Wno-error=format-nonliteral
   # Platform-specific Yuhu files (in cpu/aarch64/vm/yuhu/)
   CXXFLAGS/yuhu_macroAssembler_aarch64.o += -std=c++17 -Wno-reserved-user-defined-literal -Wno-format-nonliteral -Wno-error=format-nonliteral
   CXXFLAGS/yuhu_templateTable_aarch64.o += -std=c++17 -Wno-reserved-user-defined-literal -Wno-format-nonliteral -Wno-error=format-nonliteral
@@ -264,6 +265,7 @@ ifeq ($(USE_YUHU_COMPILER), true)
     PCH_FLAG/yuhuDebugInformationRecorder.o = $(PCH_FLAG/NO_PCH)
     PCH_FLAG/yuhuRewriteStatepointsForGC.o = $(PCH_FLAG/NO_PCH)
     PCH_FLAG/yuhuLICMSink.o = $(PCH_FLAG/NO_PCH)
+    PCH_FLAG/yuhuEscapeAnalysis.o = $(PCH_FLAG/NO_PCH)
     # Platform-specific Yuhu files (in cpu/aarch64/vm/yuhu/)
     PCH_FLAG/yuhu_macroAssembler_aarch64.o = $(PCH_FLAG/NO_PCH)
     PCH_FLAG/yuhu_templateTable_aarch64.o = $(PCH_FLAG/NO_PCH)

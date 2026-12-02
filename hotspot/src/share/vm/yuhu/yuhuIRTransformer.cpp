@@ -12,6 +12,7 @@
 #include "yuhu/yuhuInvariants.hpp"
 #include "yuhu/yuhuRewriteStatepointsForGC.hpp"
 #include "yuhu/yuhuLICMSink.hpp"
+#include "yuhu/yuhuEscapeAnalysis.hpp"
 #include "yuhu/yuhu_globals.hpp"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -283,6 +284,14 @@ llvm::Expected<llvm::orc::ThreadSafeModule> YuhuIRTransformer::runGCPasses(llvm:
 
         FPM.addPass(InstCombinePass());
         FPM.addPass(SimplifyCFGPass());
+        // Escape analysis (activity 089, Approach A).  Runs after the loop /
+        // scalar middle-end has stabilized the field-access shapes and strictly
+        // before RS4GC, so non-escaping allocations are still visible as plain
+        // addrspace(1) oops.  M2 is analysis-only (classification + trace);
+        // the scalar-replacement transform is layered on the same verdict later.
+        if (YuhuEscapeAnalysis) {
+            FPM.addPass(YuhuEscapeAnalysisPass());
+        }
         // PlaceSafepointsPass inserts gc.safepoint_poll for loops,
         // then YuhuRewriteStatepointsForGC converts to gc.statepoint
 //        FPM.addPass(PlaceSafepointsPass());
