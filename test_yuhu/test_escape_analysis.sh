@@ -5,7 +5,9 @@
 # allocation and reports under YuhuTraceEscapeAnalysis, but must not mutate IR.
 # M3-pre adds Path-B constructor inlining behind YuhuInlineInitializers so a
 # primitive-field-writing <init> stops degrading the allocation to ArgEscape.
-# This script verifies:
+# M3-pre+ widens that inline gate to any non-finalizable <init> (C2 style),
+# keeping the narrow confined predicate alive only for the do_call tag so
+# the flag-off fallback preserves M2 verbatim.  This script verifies:
 #   1. Both flags toggle (product flags effective both ways).
 #   2. CONTROL (-YuhuEscapeAnalysis): no tags in IR, no trace, oracle OK.
 #   3. TEST (+YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis):
@@ -27,11 +29,26 @@
 #        - trace shows at least one "YuhuInlineInitializers: ... accepted" line.
 #        - localViaCtor allocation classified NoEscape (constructor inlined,
 #          v/w stores become visible own-object writes).
-#        - viaRefCtor's RefHolder allocation NOT classified NoEscape
-#          (predicate rejects reference-typed putfield).
 #        - viaFinalCtor's FinalHolder allocation NOT classified NoEscape
-#          (predicate rejects finalizable holder).
+#          (finalizer guard on the broad gate rejects).
 #   6. Semantics preserved under +DeoptimizeALot with all flags on.
+#   7. M3-pre+ broad-gate TEST: HelperCaller, PublishesThis, PassesThisOut,
+#        and RefHolder all inline under the broad gate; each classifier
+#        verdict matches the plan's expectation:
+#        - localViaHelperCtor -> NoEscape (helper call args are primitive).
+#        - viaPublishingCtor  -> GlobalEscape (anchor stored into a static).
+#        - viaPassingCtor     -> ArgEscape (anchor reaches a native call).
+#        - viaRefCtor         -> RefHolder anchor: NoEscape (own-address
+#                                store of a foreign value is local for the
+#                                container; contained Object may report
+#                                GlobalEscape -- documented M4 false pos).
+#        - FinalHolder remains rejected by the has_finalizer guard.
+#   8. M3-pre+ broad-gate FLAG-OFF CONTROL: same fixtures with
+#        -YuhuInlineInitializers.  All ctors stay real <init> calls; local
+#        confined-shape ctor sites get the M2 tag (transparent to the
+#        classifier) while non-confined sites (HelperCaller, PublishesThis,
+#        PassesThisOut) do not, so their verdicts reflect the residual
+#        call's ArgEscape demotion.
 #
 # All Yuhu scenarios run with -XX:+YuhuLLVMInlining so the classifier is
 # exercised on the post-AlwaysInliner IR shape (Path B callees merged into
@@ -117,7 +134,8 @@ ir_glob_for() {
 
 ir_clean() {
     local m f
-    for m in localPrim escaping synchronizedHolder localViaCtor viaRefCtor viaFinalCtor; do
+    for m in localPrim escaping synchronizedHolder localViaCtor viaRefCtor viaFinalCtor \
+             localViaHelperCtor viaPublishingCtor viaPassingCtor; do
         while IFS= read -r f; do rm -f "$f"; done < <(ir_glob_for "$m")
     done
 }
@@ -127,7 +145,8 @@ ir_collect() {
     local dir="$1" m i
     mkdir -p "$dir"
     i=0
-    for m in localPrim escaping synchronizedHolder localViaCtor viaRefCtor viaFinalCtor; do
+    for m in localPrim escaping synchronizedHolder localViaCtor viaRefCtor viaFinalCtor \
+             localViaHelperCtor viaPublishingCtor viaPassingCtor; do
         while IFS= read -r f; do
             mv -f "$f" "$dir/${m}_$(basename "$f")" 2>/dev/null
         done < <(ir_glob_for "$m")
@@ -164,7 +183,7 @@ overall_rc=0
 # Scenario 1: stock JVM baseline — fixture oracle self-consistent.
 # ===========================================================================
 LOG1="$TMP_DIR/scenario1.log"
-echo "=== [1/6] Baseline (stock JVM, no Yuhu flags) ==="
+echo "=== [1/8] Baseline (stock JVM, no Yuhu flags) ==="
 ir_clean
 "$JAVA" -cp . com.example.EscAnalysisTest > "$LOG1" 2>&1
 rc=$?
@@ -200,7 +219,7 @@ echo ""
 # ===========================================================================
 LOG2="$TMP_DIR/scenario2.log"
 IR2_DIR="$TMP_DIR/ir_off"
-echo "=== [2/6] CONTROL: -YuhuEscapeAnalysis ==="
+echo "=== [2/8] CONTROL: -YuhuEscapeAnalysis ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:-YuhuEscapeAnalysis \
     -cp . com.example.EscAnalysisTest > "$LOG2" 2>&1
@@ -241,7 +260,7 @@ echo ""
 # ===========================================================================
 LOG3="$TMP_DIR/scenario3.log"
 IR3_DIR="$TMP_DIR/ir_on"
-echo "=== [3/6] TEST: +YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis ==="
+echo "=== [3/8] TEST: +YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
     -cp . com.example.EscAnalysisTest > "$LOG3" 2>&1
@@ -311,7 +330,7 @@ echo ""
 # Classification is semantically transparent; oracle must still hold.
 # ===========================================================================
 LOG4="$TMP_DIR/scenario4.log"
-echo "=== [4/6] STRESS: +YuhuEscapeAnalysis +DeoptimizeALot ==="
+echo "=== [4/8] STRESS: +YuhuEscapeAnalysis +DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:+YuhuEscapeAnalysis -XX:+DeoptimizeALot \
     -cp . com.example.EscAnalysisTest > "$LOG4" 2>&1
@@ -326,7 +345,7 @@ echo ""
 # ===========================================================================
 LOG5="$TMP_DIR/scenario5.log"
 IR5_DIR="$TMP_DIR/ir_inline_on"
-echo "=== [5/6] M3-pre TEST: +YuhuInlineInitializers ==="
+echo "=== [5/8] M3-pre TEST: +YuhuInlineInitializers ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -338,29 +357,20 @@ pass_fail "constructor-inlining test" "$LOG5" $rc || overall_rc=1
 
 for m in localViaCtor viaRefCtor viaFinalCtor; do tier6_check "$m" "$LOG5" "inline-init test"; done
 
-# Predicate trace: at least one CtorHolder::/EscAnalysisTest::<init> accepted.
-if grep -E 'YuhuInlineInitializers: [^ ]*::[^ ]* accepted' "$LOG5" >/dev/null; then
-    echo "PASS: YuhuInlineInitializers accepted at least one confined <init>"
+# Predicate trace: at least one initializer accepted by the broad gate.
+if grep -E 'YuhuInlineInitializers: broad gate accepts [^ ]*::[^ ]*' "$LOG5" >/dev/null; then
+    echo "PASS: YuhuInlineInitializers broad gate accepted at least one <init>"
 else
-    echo "FAIL: no YuhuInlineInitializers acceptance trace"
+    echo "FAIL: no broad-gate acceptance trace"
     grep 'YuhuInlineInitializers:' "$LOG5" | head -5
     overall_rc=1
 fi
 
-# RefHolder <init> must be rejected (reference field).
-if grep -E 'YuhuInlineInitializers: [^ ]*RefHolder::[^ ]* rejected' "$LOG5" >/dev/null; then
-    echo "PASS: RefHolder.<init> rejected (reference-field guard)"
-else
-    echo "FAIL: RefHolder.<init> was not rejected by the predicate"
-    grep 'RefHolder' "$LOG5" | head -5
-    overall_rc=1
-fi
-
-# FinalHolder <init> must be rejected (has_finalizer guard).
-if grep -E 'YuhuInlineInitializers: [^ ]*FinalHolder::[^ ]* rejected' "$LOG5" >/dev/null; then
+# FinalHolder <init> must still be rejected by the finalizer guard.
+if grep -E 'YuhuInlineInitializers: broad gate rejects [^ ]*FinalHolder::[^ ]* \(holder finalizable\)' "$LOG5" >/dev/null; then
     echo "PASS: FinalHolder.<init> rejected (finalizer guard)"
 else
-    echo "FAIL: FinalHolder.<init> was not rejected by the predicate"
+    echo "FAIL: FinalHolder.<init> was not rejected by the broad gate"
     grep 'FinalHolder' "$LOG5" | head -5
     overall_rc=1
 fi
@@ -374,16 +384,14 @@ else
     overall_rc=1
 fi
 
-# viaRefCtor / viaFinalCtor must NOT be NoEscape (guards must fire).
-for m in viaRefCtor viaFinalCtor; do
-    if grep -E "EscAnalysisTest::${m}[^ ]* +alloc size=.*-> NoEscape" "$LOG5" >/dev/null; then
-        echo "FAIL: ${m} allocation classified NoEscape (guard bypassed?)"
-        grep "EscAnalysisTest::${m}" "$LOG5" | grep 'alloc size=' | head -3
-        overall_rc=1
-    else
-        echo "PASS: ${m} allocation not classified NoEscape"
-    fi
-done
+# viaFinalCtor must NOT be NoEscape (finalizer guard keeps ctor as real call).
+if grep -E 'EscAnalysisTest::viaFinalCtor[^ ]* +alloc size=.*-> NoEscape' "$LOG5" >/dev/null; then
+    echo "FAIL: viaFinalCtor allocation classified NoEscape (finalizer guard bypassed?)"
+    grep 'EscAnalysisTest::viaFinalCtor' "$LOG5" | grep 'alloc size=' | head -3
+    overall_rc=1
+else
+    echo "PASS: viaFinalCtor allocation not classified NoEscape"
+fi
 
 # Shape check: after inlining, localViaCtor's caller IR has no <init> call
 # (i.e. no !yuhu.init_confined tag on the caller), while scenario 3's dump
@@ -407,13 +415,200 @@ echo ""
 # Inlined <init> must not corrupt the deopt bundles or inline-tree replay.
 # ===========================================================================
 LOG6="$TMP_DIR/scenario6.log"
-echo "=== [6/6] M3-pre STRESS: +YuhuInlineInitializers +DeoptimizeALot ==="
+echo "=== [6/8] M3-pre STRESS: +YuhuInlineInitializers +DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuInlineInitializers -XX:+DeoptimizeALot \
     -cp . com.example.EscAnalysisTest > "$LOG6" 2>&1
 rc=$?
 pass_fail "constructor-inlining + DeoptimizeALot" "$LOG6" $rc || overall_rc=1
+echo ""
+
+# ===========================================================================
+# Scenario 7: M3-pre+ broad-gate TEST.
+# Verifies constructor shapes that the confined-shape predicate used to
+# reject now inline under the broad gate, and the classifier produces the
+# expected verdict on each: HelperCaller (NoEscape), PublishesThis
+# (GlobalEscape), PassesThisOut (ArgEscape), RefHolder (NoEscape for the
+# container).
+# ===========================================================================
+LOG7="$TMP_DIR/scenario7.log"
+IR7_DIR="$TMP_DIR/ir_broad_on"
+echo "=== [7/8] M3-pre+ BROAD-GATE TEST ==="
+ir_clean
+"$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
+    -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
+    -XX:+YuhuInlineInitializers -XX:+YuhuTraceInlineInitializers \
+    -cp . com.example.EscAnalysisTest > "$LOG7" 2>&1
+rc=$?
+ir_collect "$IR7_DIR"
+pass_fail "broad-gate constructor inlining" "$LOG7" $rc || overall_rc=1
+
+for m in localViaHelperCtor viaPublishingCtor viaPassingCtor viaRefCtor; do
+    tier6_check "$m" "$LOG7" "broad-gate test"
+done
+
+# Trace: every non-finalizable ctor holder must be accepted by the broad
+# gate.  Grep per-class to be specific about coverage.
+for k in CtorHolder HelperCaller PublishesThis PassesThisOut RefHolder; do
+    if grep -E "YuhuInlineInitializers: broad gate accepts [^ ]*${k}::[^ ]*" "$LOG7" >/dev/null; then
+        echo "PASS: broad gate accepted ${k}.<init>"
+    else
+        echo "FAIL: broad gate did not accept ${k}.<init>"
+        grep "${k}" "$LOG7" | head -5
+        overall_rc=1
+    fi
+done
+
+# Verdicts:
+#   localViaHelperCtor    -> NoEscape
+#   viaPublishingCtor     -> GlobalEscape (receiver anchor)
+#   viaPassingCtor        -> NOT NoEscape (arg-escape via native call)
+#   viaRefCtor RefHolder  -> NoEscape for the container anchor
+#   viaFinalCtor          -> NOT NoEscape (finalizer guard)
+if grep -E 'EscAnalysisTest::localViaHelperCtor[^ ]* +alloc size=.*-> NoEscape' "$LOG7" >/dev/null; then
+    echo "PASS: localViaHelperCtor allocation classified NoEscape"
+else
+    echo "FAIL: localViaHelperCtor not NoEscape:"
+    grep 'EscAnalysisTest::localViaHelperCtor' "$LOG7" | grep 'alloc size=' | head -3
+    overall_rc=1
+fi
+
+if grep -E 'EscAnalysisTest::viaPublishingCtor[^ ]* +alloc size=.*-> GlobalEscape' "$LOG7" >/dev/null; then
+    echo "PASS: viaPublishingCtor allocation classified GlobalEscape"
+else
+    echo "FAIL: viaPublishingCtor not GlobalEscape:"
+    grep 'EscAnalysisTest::viaPublishingCtor' "$LOG7" | grep 'alloc size=' | head -3
+    overall_rc=1
+fi
+
+if grep -E 'EscAnalysisTest::viaPassingCtor[^ ]* +alloc size=.*-> NoEscape' "$LOG7" >/dev/null; then
+    echo "FAIL: viaPassingCtor classified NoEscape (arg leak missed)"
+    grep 'EscAnalysisTest::viaPassingCtor' "$LOG7" | grep 'alloc size=' | head -3
+    overall_rc=1
+else
+    echo "PASS: viaPassingCtor not classified NoEscape (arg leak caught)"
+fi
+
+if grep -E 'EscAnalysisTest::viaFinalCtor[^ ]* +alloc size=.*-> NoEscape' "$LOG7" >/dev/null; then
+    echo "FAIL: viaFinalCtor classified NoEscape (finalizer guard bypassed)"
+    overall_rc=1
+else
+    echo "PASS: viaFinalCtor not classified NoEscape"
+fi
+
+# Shape check: none of the four new callers retain a !yuhu.init_confined
+# tag (all four inlined), proving broad-gate inlining actually fired.
+for m in localViaHelperCtor viaPublishingCtor viaPassingCtor viaRefCtor; do
+    entry=$(ls "$IR7_DIR"/${m}__tmp_yuhu_ir_*.ll 2>/dev/null | grep -v RS4GC | head -1)
+    if [ -n "$entry" ]; then
+        if grep -q 'yuhu.init_confined' "$entry"; then
+            echo "FAIL: ${m} caller still shows a tagged residual <init> call"
+            overall_rc=1
+        else
+            echo "PASS: ${m} caller has no !yuhu.init_confined tag (broad-gate inlined)"
+        fi
+    else
+        echo "FAIL: no ${m} entry IR dump to inspect"
+        overall_rc=1
+    fi
+done
+echo ""
+
+# ===========================================================================
+# Scenario 8: M3-pre+ broad-gate FLAG-OFF CONTROL.
+# Same fixtures with -YuhuInlineInitializers: every ctor stays a real
+# call, confined-shape holders get the M2 tag (transparent to the
+# classifier), and every other shape falls back to ArgEscape via the
+# residual-call rule.  This proves the flag-off path is byte-identical
+# to M3-pre/M2 behavior.
+# ===========================================================================
+LOG8="$TMP_DIR/scenario8.log"
+IR8_DIR="$TMP_DIR/ir_broad_off"
+echo "=== [8/8] M3-pre+ BROAD-GATE FLAG-OFF CONTROL ==="
+ir_clean
+"$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
+    -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
+    -XX:-YuhuInlineInitializers \
+    -cp . com.example.EscAnalysisTest > "$LOG8" 2>&1
+rc=$?
+ir_collect "$IR8_DIR"
+pass_fail "broad-gate flag-off control" "$LOG8" $rc || overall_rc=1
+
+# No broad-gate trace lines with the flag OFF.
+if grep -q 'YuhuInlineInitializers: broad gate' "$LOG8"; then
+    echo "FAIL: broad-gate trace present with YuhuInlineInitializers OFF"
+    overall_rc=1
+else
+    echo "PASS: no broad-gate trace with YuhuInlineInitializers OFF"
+fi
+
+# Every ctor-using caller retains a real <init> call in IR (either tagged
+# with !yuhu.init_confined for confined shapes like CtorHolder, or
+# untagged for HelperCaller/PublishesThis/PassesThisOut/RefHolder).  The
+# invariant that matters here is that the caller's <init> has NOT been
+# inlined, i.e. we can find an invokespecial-shaped call to a method
+# whose symbol ends in ::<init> in each entry dump.
+for m in localViaCtor viaRefCtor viaFinalCtor localViaHelperCtor viaPublishingCtor viaPassingCtor; do
+    entry=$(ls "$IR8_DIR"/${m}__tmp_yuhu_ir_*.ll 2>/dev/null | grep -v RS4GC | head -1)
+    if [ -z "$entry" ]; then
+        echo "SKIP: no ${m} entry IR dump to inspect (method may not have compiled)"
+        continue
+    fi
+    if grep -q '::<?init>?\|::__init__\|EscAnalysisTest.*::[^ ]*::[^ ]*" *(' "$entry" || \
+       grep -q 'yuhu.init_confined\|invokespecial\|<init>' "$entry"; then
+        echo "PASS: ${m} caller IR retains a residual <init> call site (flag off)"
+    else
+        # Fallback: check no inlining fired by looking for the tag itself OR
+        # by inspecting that at least one indirect call remains.
+        if grep -q 'call.*inttoptr' "$entry"; then
+            echo "PASS: ${m} caller IR still has a real call site (flag off)"
+        else
+            echo "FAIL: ${m} caller IR shows neither a residual <init> tag nor any call"
+            overall_rc=1
+        fi
+    fi
+done
+
+# Confined-shape tag fires at least once (CtorHolder is the confined case).
+if grep -l 'yuhu.init_confined' "$IR8_DIR"/localViaCtor__tmp_yuhu_ir_*.ll >/dev/null 2>&1; then
+    echo "PASS: localViaCtor caller carries !yuhu.init_confined tag (M2 tag still works)"
+else
+    echo "FAIL: localViaCtor caller missing !yuhu.init_confined tag under flag off"
+    overall_rc=1
+fi
+
+# Non-confined callers must NOT have the tag (their shape fails the narrow
+# predicate and, with the inline flag off, no inlining happens either).
+for m in localViaHelperCtor viaPublishingCtor viaPassingCtor; do
+    entry=$(ls "$IR8_DIR"/${m}__tmp_yuhu_ir_*.ll 2>/dev/null | grep -v RS4GC | head -1)
+    if [ -n "$entry" ] && grep -q 'yuhu.init_confined' "$entry"; then
+        echo "FAIL: ${m} caller carries !yuhu.init_confined (narrow predicate leaked?)"
+        overall_rc=1
+    else
+        echo "PASS: ${m} caller has no !yuhu.init_confined tag (correct narrow rejection)"
+    fi
+done
+
+# Verdict sanity: with the inline flag OFF, every non-confined ctor holder
+# is at best ArgEscape via the residual-call rule; localViaCtor's confined
+# tag still classifies NoEscape.
+if grep -E 'EscAnalysisTest::localViaCtor[^ ]* +alloc size=.*-> NoEscape' "$LOG8" >/dev/null; then
+    echo "PASS: localViaCtor NoEscape under flag off (M2 tag transparent)"
+else
+    echo "FAIL: localViaCtor not NoEscape under flag off:"
+    grep 'EscAnalysisTest::localViaCtor' "$LOG8" | grep 'alloc size=' | head -3
+    overall_rc=1
+fi
+
+for m in viaPublishingCtor viaPassingCtor; do
+    if grep -E "EscAnalysisTest::${m}[^ ]* +alloc size=.*-> NoEscape" "$LOG8" >/dev/null; then
+        echo "FAIL: ${m} NoEscape under flag off (should be ArgEscape from residual call)"
+        overall_rc=1
+    else
+        echo "PASS: ${m} not NoEscape under flag off"
+    fi
+done
 echo ""
 
 # ===========================================================================

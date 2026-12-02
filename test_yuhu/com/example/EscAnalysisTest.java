@@ -5,11 +5,17 @@ package com.example;
  * YuhuTraceEscapeAnalysis, YuhuInlineInitializers, YuhuTraceInlineInitializers).
  *
  * Milestone M2 is analysis-only: the pass classifies each allocation but
- * changes nothing.  Milestone M3-pre widens the class of allocation that
+ * changes nothing.  Milestone M3-pre widened the class of allocation that
  * reaches NoEscape by letting Path B inline a confined instance initializer
  * (non-finalizable <init> chain whose body matches the primitive-write
  * shape described on YuhuInliner::is_confined_initializer), so the stores
- * inside <init> become own-object stores in the caller's IR.
+ * inside <init> become own-object stores in the caller's IR.  Milestone
+ * M3-pre+ retires that shape restriction on the INLINING side: any
+ * non-finalizable <init> is now an inline candidate under YuhuInline
+ * Initializers, matching C2's posture, and the classifier's conservatism
+ * is the sole safety net for shapes outside the confined whitelist.  The
+ * narrow is_confined_initializer predicate survives only at the do_call
+ * tag-emission site so the flag-off fallback still preserves M2 verbatim.
  *
  * Expected verdicts (YuhuEscapeAnalysisPass, conservative use-walk):
  *   localPrim          -> NoEscape      (holder never leaves the frame:
@@ -24,20 +30,47 @@ package com.example;
  *   localViaCtor       -> NoEscape iff YuhuInlineInitializers is on AND
  *                         YuhuLLVMInlining is on (CtorHolder.<init> inlined,
  *                         v/w stores visible as own-object stores).
- *                         Otherwise ArgEscape: the residual <init> call is
- *                         confined so the M2 tag keeps the walk alive, but
- *                         M2's narrow classifier still treats the receiver
- *                         operand as an ArgEscape demotion unless the tag
- *                         fires; when the tag does fire, the verdict is
- *                         NoEscape even without inlining.  Test asserts
- *                         the IN-LINE case specifically: with both flags
- *                         on the caller's IR contains the putfield stores
- *                         directly and no <init> call survives.
- *   viaRefCtor         -> NOT NoEscape for the RefHolder allocation
- *                         (predicate rejects reference-typed putfield,
- *                         <init> stays a real call, anchor leaks as arg).
- *   viaFinalCtor       -> NOT NoEscape (holder is finalizable, predicate
- *                         rejects, same leak path as viaRefCtor).
+ *                         Under M3-pre+ this verdict is unchanged from
+ *                         M3-pre because CtorHolder still fits both the
+ *                         broad inline gate and the narrow confined tag.
+ *   viaRefCtor         -> Under M3-pre this was ArgEscape (predicate
+ *                         rejected reference-typed putfield, <init> stayed
+ *                         a real call, anchor leaked as arg).  Under
+ *                         M3-pre+ the broad gate accepts RefHolder.<init>
+ *                         so it INLINES and the caller sees the reference
+ *                         store directly.  Verdicts change: RefHolder's
+ *                         anchor is NoEscape (the ref putfield stores a
+ *                         FOREIGN value into an OWN address -- local for
+ *                         the container), while the contained Object's
+ *                         anchor is GlobalEscape (M4 false positive on
+ *                         reference-field container writes, documented).
+ *                         Neither anchor enables M3's primitive-only
+ *                         scalar-replacement transform.
+ *   viaFinalCtor       -> NOT NoEscape (holder is finalizable, both the
+ *                         narrow confined predicate AND the broad gate
+ *                         reject, same leak path as M3-pre).
+ *   localViaHelperCtor -> NoEscape iff YuhuInlineInitializers is on AND
+ *                         YuhuLLVMInlining is on.  M3-pre rejected this
+ *                         shape (invokestatic in the ctor body is outside
+ *                         the confined whitelist); M3-pre+ inlines it, so
+ *                         the caller sees only a helper call whose args
+ *                         are primitive (no anchor reaches it) plus an
+ *                         own-primitive-field store.  Proves the broad
+ *                         gate enables M3 on constructor shapes that the
+ *                         confined whitelist missed.
+ *   viaPublishingCtor  -> GlobalEscape (ctor stores the receiver into a
+ *                         static field: after inlining the caller sees
+ *                         store of anchor into a foreign non-anchor address
+ *                         => GlobalEscape).  Proves the classifier still
+ *                         correctly refuses M3 on publishing ctors that
+ *                         the confined predicate used to reject upfront.
+ *   viaPassingCtor     -> ArgEscape (ctor passes the receiver to a native
+ *                         helper System.identityHashCode: after inlining
+ *                         the caller sees a real call with the anchor as
+ *                         an argument => SawCallArg => ArgEscape).  Proves
+ *                         the classifier still correctly refuses M3 on
+ *                         arg-leaking ctors that the confined predicate
+ *                         used to reject upfront.
  *
  * Fixture constraints that keep the verdicts meaningful:
  *   - No non-inlined calls that pass the object (an inlined <init> is fine:
@@ -274,10 +307,18 @@ public class EscAnalysisTest {
         return acc + hv;
     }
 
-    /** Reference-typed field: predicate rejects, so CtorHolder is NOT a
-     *  confined initializer even though the body is otherwise straight-line.
-     *  The <init> call remains real and the RefHolder anchor is at best
-     *  ArgEscape (see the plan's reference-field guard). */
+    /** Reference-typed field: under M3-pre the confined predicate rejected
+     *  this shape (reference putfield is outside the whitelist), so the
+     *  <init> call stayed real and the anchor leaked as arg.  Under
+     *  M3-pre+ the broad gate accepts it, so <init> INLINES and the
+     *  caller's IR contains the reference store directly: the RefHolder
+     *  anchor stays NoEscape (its own-field write stores a foreign value
+     *  into a receiver-derived address -- local for the container) while
+     *  the contained Object's anchor is classified GlobalEscape by the
+     *  classifier's reference-container false positive (documented under
+     *  "Known deliberate false positives" in yuhuEscapeAnalysis.cpp).
+     *  Neither anchor enables M3's primitive-only transform, so this
+     *  fixture stays inside M4's scope either way. */
     static class RefHolder { Object r;
         RefHolder(Object o) { r = o; } }
 
@@ -382,6 +423,188 @@ public class EscAnalysisTest {
         return acc + hv;
     }
 
+    // -----------------------------------------------------------------
+    // M3-pre+ fixtures: constructor shapes that the narrow confined
+    // predicate rejected but the broad C2-style gate now admits.  Each
+    // asserts the classifier catches the escape (or does not falsely
+    // report one) on the merged post-AlwaysInliner IR.
+    // -----------------------------------------------------------------
+
+    /** Static helper used by HelperCaller's <init>.  Small enough for Path
+     *  B to inline in-place (computeHelper itself is straight-line with
+     *  one xor + one add, so both paths can absorb it).  The important
+     *  property is that no anchor-derived value crosses the call boundary,
+     *  so the classifier keeps the caller's holder NoEscape. */
+    static int computeHelper(int x) { return (x ^ 0x5A5A5A5A) + 3; }
+
+    static class HelperCaller { int v;
+        HelperCaller(int a) { v = computeHelper(a); } }
+
+    static long localViaHelperCtor(int N) {
+        HelperCaller h = new HelperCaller(N ^ HBASE);
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ h.v) + 1;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + h.v;
+    }
+
+    static long localViaHelperCtorOracle(int N) {
+        int hv = ((N ^ HBASE) ^ 0x5A5A5A5A) + 3;
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ hv) + 1;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + hv;
+    }
+
+    /** Publishing ctor: stores the receiver into a static field.  M3-pre
+     *  rejected this shape (putstatic is outside the confined whitelist),
+     *  so the <init> call stayed real and the anchor leaked as a call
+     *  arg (ArgEscape).  M3-pre+ INLINES, so the classifier directly
+     *  observes the anchor stored into a foreign (non-anchor-derived)
+     *  address (the static's slot) => GlobalEscape.  Verdict becomes
+     *  strictly worse (ArgEscape -> GlobalEscape) but both are NOT
+     *  NoEscape, so M3 still refuses the transform. */
+    static class PublishesThis { int v;
+        static PublishesThis lastPub;
+        PublishesThis(int a) { v = a; lastPub = this; } }
+
+    static long viaPublishingCtor(int N) {
+        PublishesThis h = new PublishesThis(N ^ HBASE);
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ h.v) + 1;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        // Read back through the static sink so the publishing store is not
+        // dead-code eliminated even under aggressive SimplifyCFG.
+        return acc + h.v + PublishesThis.lastPub.v;
+    }
+
+    static long viaPublishingCtorOracle(int N) {
+        int hv = N ^ HBASE;
+        PublishesThis.lastPub = new PublishesThis(hv);   // matches the sink
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ hv) + 1;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + hv + hv;
+    }
+
+    /** Arg-leaking ctor: passes the receiver to a native call.  Path B
+     *  inlines the ctor (System.identityHashCode is native, so it always
+     *  remains a real call inside the inlinee body); after AlwaysInliner
+     *  the caller sees the anchor as an argument to that real call.
+     *  Classifier's CallBase branch sets SawCallArg => ArgEscape. */
+    static int pHashCodeSink;
+    static class PassesThisOut { int v;
+        PassesThisOut(int a) {
+            v = a;
+            pHashCodeSink = System.identityHashCode(this);
+        } }
+
+    static long viaPassingCtor(int N) {
+        PassesThisOut h = new PassesThisOut(N ^ HBASE);
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ h.v) + 1;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + h.v;
+    }
+
+    static long viaPassingCtorOracle(int N) {
+        int hv = N ^ HBASE;
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ hv) + 1;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + hv;
+    }
+
     static long check(String tag, long got, long want) {
         if (got != want) {
             System.out.println("FAIL: " + tag + ": got " + got + " want " + want);
@@ -405,6 +628,12 @@ public class EscAnalysisTest {
                   viaRefCtorOracle(warmN));
             check("warm-final",     viaFinalCtor(warmN),
                   viaFinalCtorOracle(warmN));
+            check("warm-helper",    localViaHelperCtor(warmN),
+                  localViaHelperCtorOracle(warmN));
+            check("warm-publish",   viaPublishingCtor(warmN),
+                  viaPublishingCtorOracle(warmN));
+            check("warm-pass",      viaPassingCtor(warmN),
+                  viaPassingCtorOracle(warmN));
         }
 
         final int bigN = 100_000;
@@ -419,6 +648,12 @@ public class EscAnalysisTest {
                   viaRefCtorOracle(bigN));
             check("big-final",     viaFinalCtor(bigN),
                   viaFinalCtorOracle(bigN));
+            check("big-helper",    localViaHelperCtor(bigN),
+                  localViaHelperCtorOracle(bigN));
+            check("big-publish",   viaPublishingCtor(bigN),
+                  viaPublishingCtorOracle(bigN));
+            check("big-pass",      viaPassingCtor(bigN),
+                  viaPassingCtorOracle(bigN));
         }
 
         // The escaping() fixture must actually publish through the sink.

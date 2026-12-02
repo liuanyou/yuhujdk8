@@ -454,6 +454,52 @@ bool YuhuInliner::is_confined_initializer(ciMethod* m, int depth) {
   return true;
 }
 
+// M3-pre+ (C2-style broad constructor inlining): the broad gate.
+//
+// Public: see yuhuInliner.hpp for the full contract.  Unlike
+// is_confined_initializer above, this predicate does not inspect
+// bytecodes.  It admits any non-finalizable <init> as a Path B inlining
+// candidate; the outer may_be_inlinable still enforces the general
+// size / jsr / native / abstract / holder-linked gates, and Path B's
+// own allow_exception_handlers / allow_monitors policy decides whether
+// a handler-bearing or synchronized initializer is claimable.  Escape
+// correctness for shapes outside the confined whitelist is delegated
+// entirely to yuhuEscapeAnalysis.cpp's classifier on the merged IR.
+//
+// The finalizer guard remains: it is the only hard rule that must
+// survive broadening because the rewriter rewrites the Object.<init>
+// CP entry of every finalizable subclass to a register_finalizer
+// helper, and we would silently skip that registration if we inlined
+// the raw empty body.  has_finalizer propagates down the class
+// hierarchy at class-file parse time (classFileParser.cpp sets the
+// subclass flag when either the super already has one or the subclass
+// declares a non-empty finalize()), so one check on the holder covers
+// every ancestor in the chain.
+bool YuhuInliner::may_inline_initializer(ciMethod* m) {
+  if (m == NULL) return false;
+  if (!m->is_initializer()) return false;
+  // <clinit> shares is_initializer(); it has no receiver to inline.
+  if (m->name() != ciSymbol::object_initializer_name()) {
+    if (YuhuTraceInlineInitializers) {
+      tty->print_cr("YuhuInlineInitializers: broad gate rejects %s::%s (clinit, not init)",
+                    m->holder()->name()->as_utf8(), m->name()->as_utf8());
+    }
+    return false;
+  }
+  if (m->holder()->has_finalizer()) {
+    if (YuhuTraceInlineInitializers) {
+      tty->print_cr("YuhuInlineInitializers: broad gate rejects %s::%s (holder finalizable)",
+                    m->holder()->name()->as_utf8(), m->name()->as_utf8());
+    }
+    return false;
+  }
+  if (YuhuTraceInlineInitializers) {
+    tty->print_cr("YuhuInlineInitializers: broad gate accepts %s::%s",
+                  m->holder()->name()->as_utf8(), m->name()->as_utf8());
+  }
+  return true;
+}
+
 // Quick checks so we can bail out before doing too much
 bool YuhuInliner::may_be_inlinable(ciMethod *target, bool allow_exception_handlers, bool allow_monitors) {
   // Guard against triggering constant-pool resolution on a klass that
@@ -524,20 +570,24 @@ bool YuhuInliner::may_be_inlinable(ciMethod *target, bool allow_exception_handle
   if (!allow_exception_handlers && target->has_exception_handlers())
     return false;
 
-  // Don't try to inline constructors, as they must
-  // eventually call Object.<init> which we can't inline.
-  // Note that this catches <clinit> too, but why would
-  // we be compiling that?
+  // Constructors and Object.<init>: M3-pre+ (C2-style broad inlining)
+  // admits any non-finalizable <init> that also survives the general
+  // gates above (code_size <= YuhuMaxInlineSize, no jsrs, holder
+  // linked, not native, not abstract, and Path B's allow_monitors /
+  // allow_exception_handlers policy for synchronized / try-catch
+  // constructors).  Escape correctness for shapes outside the confined
+  // whitelist is the classifier's problem: a leaked receiver still
+  // shows up in the caller's merged IR as either a foreign-address
+  // store (GlobalEscape), a call arg (ArgEscape), or a frame-slot-
+  // reaching runtime call (ArgEscape via the post-pass).
   //
-  // M3-pre: YuhuInlineInitializers opens an exception for a confined
-  // initializer -- a non-finalizable <init> chain that fits the shape
-  // described on YuhuInliner::is_confined_initializer.  Path A's is_inlinable
-  // still rejects any callee containing an invoke, so the relaxation only
-  // has an observable effect when Path B runs (YuhuLLVMInlining on).  The
-  // M2 !yuhu.init_confined builder tag stays for the flag-off case, so
-  // classifier semantics are unchanged when the new flag is off.
+  // The finalizer guard is the sole hard rule that must not be relaxed
+  // -- see YuhuInliner::may_inline_initializer for the rewriter
+  // rationale.  When YuhuInlineInitializers is off, we fall through to
+  // the historic refusal so this commit is byte-identical to M3-pre
+  // for a stock build.
   if (target->is_initializer()) {
-    if (!(YuhuInlineInitializers && is_confined_initializer(target))) {
+    if (!(YuhuInlineInitializers && may_inline_initializer(target))) {
       if (YuhuTraceInlineInitializers) {
         tty->print_cr("YuhuInlineInitializers: may_be_inlinable rejects initializer %s::%s (flag=%d)",
                       target->holder()->name()->as_utf8(), target->name()->as_utf8(),
@@ -547,13 +597,13 @@ bool YuhuInliner::may_be_inlinable(ciMethod *target, bool allow_exception_handle
     }
   }
 
-  // Mustn't inline Object.<init>
-  // Should be caught by the above, but just in case...
-  // M3-pre: with YuhuInlineInitializers on AND a non-finalizable holder,
-  // Object.<init> is a trivial {aload_0; return} body that inlines to a
-  // no-op; when RegisterFinalizersAtInit is in effect the rewriter would
-  // have inserted a helper call that we must not skip, so keep the refusal
-  // for any finalizable klass (has_finalizer propagates up the chain).
+  // Mustn't inline Object.<init> -- should be caught by the branch
+  // above (Object.<init> IS an initializer), kept as a defensive
+  // net in case the target reaches here via a non-standard path.
+  // M3-pre+: same broad relaxation as above: Object.<init> on a
+  // non-finalizable holder is {aload_0; return} and inlines to a
+  // no-op; a finalizable holder must keep the call so the rewriter-
+  // inserted register_finalizer helper still fires.
   if (target->intrinsic_id() == vmIntrinsics::_Object_init) {
     if (!(YuhuInlineInitializers && !target->holder()->has_finalizer())) {
       if (YuhuTraceInlineInitializers) {

@@ -135,6 +135,35 @@ class YuhuInliner : public AllStatic {
   // Depth counts how many super-<init> links have already been accepted;
   // callers pass 0 for the topmost callee.
   static bool is_confined_initializer(ciMethod* m, int depth = 0);
+
+  // M3-pre+ (C2-style broad constructor inlining): the broad gate used
+  // by may_be_inlinable to decide whether an instance initializer is an
+  // inlining candidate under YuhuInlineInitializers.  Contract: "it is
+  // safe to build a Path B inlinee for this initializer".  Unlike the
+  // narrow is_confined_initializer above, this predicate does not walk
+  // bytecodes -- any non-finalizable <init> is accepted here, and the
+  // general may_be_inlinable gates (code_size <= YuhuMaxInlineSize, no
+  // jsrs, holder linked, not native, not abstract) plus Path B's own
+  // allow_exception_handlers/allow_monitors policy decide the rest.
+  // Escape correctness for shapes outside the confined whitelist is
+  // delegated to the classifier in yuhuEscapeAnalysis.cpp: a leaked
+  // receiver still shows up in the caller's merged IR as either a
+  // foreign-address store (GlobalEscape), a call arg (ArgEscape), or a
+  // frame-slot-reaching runtime call (ArgEscape via the post-pass).
+  //
+  // The finalizer guard is the one hard rule that cannot be relaxed:
+  // Object.<init> reads as {aload_0; return} from java.lang.Object's
+  // classfile, but the rewriter redirects the CP entry of every
+  // finalizable subclass to a Runtime::register_finalizer helper.  If
+  // we inlined the raw empty body for a finalizable receiver we would
+  // skip registration and the object would never reach the finalizer
+  // queue.  ciInstanceKlass::has_finalizer() propagates from super at
+  // class-file parse time, so one check on the holder covers the whole
+  // chain.  is_confined_initializer remains the tag-emission predicate
+  // at do_call: only constructors we can PROVE do not leak the receiver
+  // get the !yuhu.init_confined metadata, so a shape that is safe to
+  // INLINE is not automatically safe to TAG.
+  static bool may_inline_initializer(ciMethod* m);
 };
 
 #endif // SHARE_VM_YUHU_YUHUINLINER_HPP
