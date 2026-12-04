@@ -30,6 +30,10 @@
 #include "llvm/Transforms/Scalar/LICM.h"
 #include "llvm/Transforms/Scalar/LoopUnrollPass.h"
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
+// Scalar-replacement passes (M3, gated on YuhuScalarReplacement):
+#include "llvm/Transforms/Scalar/ADCE.h"
+#include "llvm/Transforms/Scalar/SROA.h"
+#include "llvm/Transforms/Scalar/DeadStoreElimination.h"
 
 using namespace llvm;
 
@@ -288,9 +292,17 @@ llvm::Expected<llvm::orc::ThreadSafeModule> YuhuIRTransformer::runGCPasses(llvm:
         // scalar middle-end has stabilized the field-access shapes and strictly
         // before RS4GC, so non-escaping allocations are still visible as plain
         // addrspace(1) oops.  M2 is analysis-only (classification + trace);
-        // the scalar-replacement transform is layered on the same verdict later.
+        // M3 (YuhuScalarReplacement) additionally rewrites NoEscape primitive-
+        // only allocations into stack allocas, then runs ADCE/SROA/DSE to
+        // scalarize them into SSA registers before RS4GC sees the function.
         if (YuhuEscapeAnalysis) {
             FPM.addPass(YuhuEscapeAnalysisPass());
+            if (YuhuScalarReplacement) {
+                FPM.addPass(ADCEPass());
+                FPM.addPass(SROAPass(SROAOptions::ModifyCFG));
+                FPM.addPass(DSEPass());
+                FPM.addPass(SimplifyCFGPass());
+            }
         }
         // PlaceSafepointsPass inserts gc.safepoint_poll for loops,
         // then YuhuRewriteStatepointsForGC converts to gc.statepoint

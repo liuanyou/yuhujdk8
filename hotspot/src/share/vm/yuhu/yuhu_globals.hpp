@@ -148,6 +148,17 @@
           "initializer and whether may_be_inlinable accepted it under "         \
           "YuhuInlineInitializers.")                                            \
                                                                               \
+  /* escape analysis: scalar replacement (M3) */                              \
+  product(bool, YuhuScalarReplacement, false,                                 \
+          "When YuhuEscapeAnalysis is also on, transform NoEscape "             \
+          "primitive-only allocations into a stack alloca plus SROA, "          \
+          "eliminating the heap object, its TLAB/Eden bump and its slow-path "  \
+          "new_instance call so the allocation never becomes a GC root.  Only "  \
+          "allocations whose own-field stores are all non-pointer (primitive "   \
+          "fields) are rewritten; reference-field objects are left heap- "       \
+          "allocated because the collector must still trace their fields.  "    \
+          "Requires YuhuEscapeAnalysis; no effect without it.  Off by default.")\
+                                                                              \
   product(ccstr, YuhuOptimizationLevel, "Default",                           \
           "The optimization level passed to LLVM, possible values: None, Less, Default and Agressive") \
                                                                               \
@@ -160,6 +171,9 @@
                                                                               \
   develop(ccstr, YuhuCompileExcludeOf, NULL,                                 \
           "Exclude specified methods from Yuhu compilation (comma-separated patterns)") \
+                                                                                     \
+  develop(bool, YuhuCompileNormalOnly, false,                                  \
+          "Compile normal method only")                                                 \
                                                                                      \
   develop(bool, YuhuCompileOsrOnly, false,                                  \
           "Compile osr method only")                       \

@@ -1269,12 +1269,22 @@ void YuhuCompiler::compile_method(ciEnv*    env,
   assert(is_initialized(), "should be");
   ResourceMark rm;
 
+    if (YuhuCompileNormalOnly) {
+        if (entry_bci != InvocationEntryBci) {
+            tty->print_cr("Yuhu: SKIPPING osr compilation for %s (entry_bci=%d) - YuhuCompileNormalOnly turned on",
+                          methodname(target->holder()->name()->as_utf8(), target->name()->as_utf8()),
+                          entry_bci);
+            env->record_failure("YuhuCompileNormalOnly turned on: skipping osr compilation");
+            return;
+        }
+    }
+
   if (YuhuCompileOsrOnly) {
       if (entry_bci == InvocationEntryBci) {
-          tty->print_cr("Yuhu: SKIPPING normal compilation for %s (entry_bci=%d) - osr-only test mode",
+          tty->print_cr("Yuhu: SKIPPING normal compilation for %s (entry_bci=%d) - YuhuCompileOsrOnly turned on",
                         methodname(target->holder()->name()->as_utf8(), target->name()->as_utf8()),
                         entry_bci);
-          env->record_failure("osr-only test mode: skipping normal compilation");
+          env->record_failure("YuhuCompileOsrOnly turned on: skipping normal compilation");
           return;
       }
   }

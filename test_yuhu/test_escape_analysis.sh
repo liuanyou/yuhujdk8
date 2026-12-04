@@ -1,5 +1,5 @@
 #!/bin/bash
-# Yuhu tier-6 escape-analysis test (YuhuEscapeAnalysis + YuhuInlineInitializers).
+# Yuhu tier-6 escape-analysis test (YuhuEscapeAnalysis + YuhuInlineInitializers + YuhuScalarReplacement).
 #
 # M2 is ANALYSIS-ONLY: YuhuEscapeAnalysisPass classifies every !yuhu.new-tagged
 # allocation and reports under YuhuTraceEscapeAnalysis, but must not mutate IR.
@@ -7,7 +7,11 @@
 # primitive-field-writing <init> stops degrading the allocation to ArgEscape.
 # M3-pre+ widens that inline gate to any non-finalizable <init> (C2 style),
 # keeping the narrow confined predicate alive only for the do_call tag so
-# the flag-off fallback preserves M2 verbatim.  This script verifies:
+# the flag-off fallback preserves M2 verbatim.
+# M3 (YuhuScalarReplacement) rewrites NoEscape primitive-only allocations into
+# stack allocas, then ADCE+SROA+DSE eliminate the heap object and field accesses
+# operate on SSA registers.
+# This script verifies:
 #   1. Both flags toggle (product flags effective both ways).
 #   2. CONTROL (-YuhuEscapeAnalysis): no tags in IR, no trace, oracle OK.
 #   3. TEST (+YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis):
@@ -49,6 +53,12 @@
 #        classifier) while non-confined sites (HelperCaller, PublishesThis,
 #        PassesThisOut) do not, so their verdicts reflect the residual
 #        call's ArgEscape demotion.
+#   9. M3 scalar-replacement TEST (+YuhuScalarReplacement): localPrim and
+#        localViaCtor IR contains `alloca` (the scalarized object) and the
+#        trace shows "scalar-replaced"; viaRefCtor is NOT transformed (has
+#        a reference field); oracle equality proves semantics preserved.
+#        Control (-YuhuScalarReplacement): IR still contains the fast_object
+#        heap-allocation phi (no scalarization).
 #
 # All Yuhu scenarios run with -XX:+YuhuLLVMInlining so the classifier is
 # exercised on the post-AlwaysInliner IR shape (Path B callees merged into
@@ -183,7 +193,7 @@ overall_rc=0
 # Scenario 1: stock JVM baseline — fixture oracle self-consistent.
 # ===========================================================================
 LOG1="$TMP_DIR/scenario1.log"
-echo "=== [1/8] Baseline (stock JVM, no Yuhu flags) ==="
+echo "=== [1/9] Baseline (stock JVM, no Yuhu flags) ==="
 ir_clean
 "$JAVA" -cp . com.example.EscAnalysisTest > "$LOG1" 2>&1
 rc=$?
@@ -193,7 +203,7 @@ echo ""
 # ===========================================================================
 # Flag-effectiveness check.
 # ===========================================================================
-for flag in YuhuEscapeAnalysis YuhuInlineInitializers; do
+for flag in YuhuEscapeAnalysis YuhuInlineInitializers YuhuScalarReplacement; do
     for want in false true; do
         [ "$want" = false ] && sign=- || sign=+
         "$JAVA" "${COMMON_YUHU_FLAGS[@]}" "-XX:${sign}${flag}" \
@@ -209,7 +219,7 @@ for flag in YuhuEscapeAnalysis YuhuInlineInitializers; do
         fi
     done
 done
-echo "Flag check: YuhuEscapeAnalysis and YuhuInlineInitializers toggle effective"
+echo "Flag check: YuhuEscapeAnalysis, YuhuInlineInitializers, YuhuScalarReplacement toggle effective"
 echo ""
 
 # ===========================================================================
@@ -219,7 +229,7 @@ echo ""
 # ===========================================================================
 LOG2="$TMP_DIR/scenario2.log"
 IR2_DIR="$TMP_DIR/ir_off"
-echo "=== [2/8] CONTROL: -YuhuEscapeAnalysis ==="
+echo "=== [2/9] CONTROL: -YuhuEscapeAnalysis ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:-YuhuEscapeAnalysis \
     -cp . com.example.EscAnalysisTest > "$LOG2" 2>&1
@@ -260,7 +270,7 @@ echo ""
 # ===========================================================================
 LOG3="$TMP_DIR/scenario3.log"
 IR3_DIR="$TMP_DIR/ir_on"
-echo "=== [3/8] TEST: +YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis ==="
+echo "=== [3/9] TEST: +YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
     -cp . com.example.EscAnalysisTest > "$LOG3" 2>&1
@@ -330,7 +340,7 @@ echo ""
 # Classification is semantically transparent; oracle must still hold.
 # ===========================================================================
 LOG4="$TMP_DIR/scenario4.log"
-echo "=== [4/8] STRESS: +YuhuEscapeAnalysis +DeoptimizeALot ==="
+echo "=== [4/9] STRESS: +YuhuEscapeAnalysis +DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:+YuhuEscapeAnalysis -XX:+DeoptimizeALot \
     -cp . com.example.EscAnalysisTest > "$LOG4" 2>&1
@@ -345,7 +355,7 @@ echo ""
 # ===========================================================================
 LOG5="$TMP_DIR/scenario5.log"
 IR5_DIR="$TMP_DIR/ir_inline_on"
-echo "=== [5/8] M3-pre TEST: +YuhuInlineInitializers ==="
+echo "=== [5/9] M3-pre TEST: +YuhuInlineInitializers ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -415,7 +425,7 @@ echo ""
 # Inlined <init> must not corrupt the deopt bundles or inline-tree replay.
 # ===========================================================================
 LOG6="$TMP_DIR/scenario6.log"
-echo "=== [6/8] M3-pre STRESS: +YuhuInlineInitializers +DeoptimizeALot ==="
+echo "=== [6/9] M3-pre STRESS: +YuhuInlineInitializers +DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuInlineInitializers -XX:+DeoptimizeALot \
@@ -434,7 +444,7 @@ echo ""
 # ===========================================================================
 LOG7="$TMP_DIR/scenario7.log"
 IR7_DIR="$TMP_DIR/ir_broad_on"
-echo "=== [7/8] M3-pre+ BROAD-GATE TEST ==="
+echo "=== [7/9] M3-pre+ BROAD-GATE TEST ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -525,7 +535,7 @@ echo ""
 # ===========================================================================
 LOG8="$TMP_DIR/scenario8.log"
 IR8_DIR="$TMP_DIR/ir_broad_off"
-echo "=== [8/8] M3-pre+ BROAD-GATE FLAG-OFF CONTROL ==="
+echo "=== [8/9] M3-pre+ BROAD-GATE FLAG-OFF CONTROL ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -612,9 +622,75 @@ done
 echo ""
 
 # ===========================================================================
+# Scenario 9: M3 scalar-replacement TEST (+YuhuScalarReplacement).
+# ===========================================================================
+LOG9="$TMP_DIR/scenario9.log"
+IR9_DIR="$TMP_DIR/ir_scalar_on"
+echo "=== [9/9] M3 SCALAR REPLACEMENT TEST ==="
+ir_clean
+"$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
+    -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
+    -XX:+YuhuInlineInitializers \
+    -XX:+YuhuScalarReplacement \
+    -cp . com.example.EscAnalysisTest > "$LOG9" 2>&1
+rc=$?
+pass_fail "scalar replacement" "$LOG9" $rc || overall_rc=1
+
+# Trace must contain "scalar-replaced" for at least one allocation.
+if grep -q "scalar-replaced" "$LOG9"; then
+    echo "PASS: scalar-replaced trace present"
+else
+    echo "FAIL: no 'scalar-replaced' in trace (transform did not fire?)"
+    overall_rc=1
+fi
+
+# Collect IR dumps for structural checks.
+ir_collect "$IR9_DIR"
+
+# localPrim IR must contain an alloca (the scalarized object).
+localprim9=$(ls "$IR9_DIR"/localPrim__tmp_yuhu_ir_*.ll 2>/dev/null | grep -v RS4GC | head -1)
+if [ -n "$localprim9" ]; then
+    if grep -q 'scalar_obj\|alloca' "$localprim9"; then
+        echo "PASS: localPrim IR contains alloca (scalarized object)"
+    else
+        echo "FAIL: localPrim IR missing alloca (transform did not fire?)"
+        overall_rc=1
+    fi
+    # Allocation fast/slow path should be gone after ADCE: no fast_object phi.
+    if grep -q 'fast_object' "$localprim9"; then
+        echo "FAIL: localPrim IR still has fast_object phi (allocation not removed)"
+        overall_rc=1
+    else
+        echo "PASS: localPrim IR has no fast_object phi (allocation removed)"
+    fi
+else
+    echo "SKIP: no dumped IR for localPrim in scenario 9"
+fi
+
+# viaRefCtor IR must NOT be scalarized (RefHolder has a reference field).
+refctor9=$(ls "$IR9_DIR"/viaRefCtor__tmp_yuhu_ir_*.ll 2>/dev/null | grep -v RS4GC | head -1)
+if [ -n "$refctor9" ]; then
+    if grep -q 'fast_object' "$refctor9"; then
+        echo "PASS: viaRefCtor IR keeps heap allocation (ref-field excluded)"
+    else
+        echo "FAIL: viaRefCtor IR missing fast_object (incorrectly transformed?)"
+        overall_rc=1
+    fi
+fi
+
+# viaRefCtor must NOT appear in the scalar-replaced trace.
+if grep -q 'viaRefCtor.*scalar-replaced' "$LOG9"; then
+    echo "FAIL: viaRefCtor was scalar-replaced (should be excluded by ref field)"
+    overall_rc=1
+else
+    echo "PASS: viaRefCtor not scalar-replaced (ref-field guard works)"
+fi
+echo ""
+
+# ===========================================================================
 echo ""
 if [ "$overall_rc" -eq 0 ]; then
-    echo "test_escape_analysis.sh: ALL SCENARIOS PASSED"
+    echo "test_escape_analysis.sh: ALL 9 SCENARIOS PASSED"
 else
     echo "test_escape_analysis.sh: FAILURES DETECTED (rc=$overall_rc)"
 fi

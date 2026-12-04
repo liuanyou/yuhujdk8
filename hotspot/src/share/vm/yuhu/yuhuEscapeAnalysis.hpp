@@ -5,13 +5,19 @@
  * This code is free software; you can redistribute it and/or modify it
  * under the terms of the GNU General Public License version 2 only.
  *
- * YuhuEscapeAnalysis - custom (Approach A) escape analysis, milestone M2.
+ * YuhuEscapeAnalysis - custom (Approach A) escape analysis, milestones M2+M3.
  *
  * Classifies every 'new' allocation (tagged !yuhu.new by do_new) as NoEscape /
- * ArgEscape / GlobalEscape over the post-inlining, pre-RS4GC tier-6 IR. In this
- * milestone the pass is analysis-only: it mutates nothing and merely reports the
- * verdict under YuhuTraceEscapeAnalysis. The scalar-replacement transform (M3)
- * is layered on the same verdict later.
+ * ArgEscape / GlobalEscape over the post-inlining, pre-RS4GC tier-6 IR.
+ *
+ * When YuhuScalarReplacement is OFF (M2 behavior): analysis-only, mutates
+ * nothing, reports under YuhuTraceEscapeAnalysis, returns PreservedAnalyses::all().
+ *
+ * When YuhuScalarReplacement is ON (M3): additionally rewrites each NoEscape
+ * primitive-only allocation into a stack alloca + addrspacecast, erases the
+ * slow-path new_instance call, and returns PreservedAnalyses::none().  The
+ * subsequent ADCE/SROA/DSE/SimplifyCFG pass group (added in runGCPasses) then
+ * scalarizes the alloca into SSA registers and cleans dead allocation code.
  */
 
 #ifndef SHARE_VM_YUHU_YUHUESCAPENALYSIS_HPP
@@ -84,7 +90,9 @@ enum class YuhuEscapeState {
 //
 // Placement: FunctionPassManager in YuhuIRTransformer::runGCPasses, added after
 // InstCombine/SimplifyCFG and strictly before YuhuRewriteStatepointsForGC,
-// gated on the YuhuEscapeAnalysis product flag.
+// gated on the YuhuEscapeAnalysis product flag.  When YuhuScalarReplacement is
+// also on, ADCE+SROA+DSE+SimplifyCFG are added immediately after this pass to
+// complete the scalarization pipeline before RS4GC.
 //
 //===----------------------------------------------------------------------===//
 class YuhuEscapeAnalysisPass

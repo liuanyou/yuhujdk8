@@ -23,17 +23,23 @@
 // HotSpot's two-argument assert() used by the ci/*.hpp headers reached above.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/FileSystem.h"
+
+#include <string>
+#include <system_error>
 
 using namespace llvm;
 
@@ -125,8 +131,17 @@ bool asFrameSlot(const Value *Addr, const llvm::DataLayout &DL,
 // Walk the anchor's use graph.  Returns NoEscape if the object stays fully
 // confined, ArgEscape if it is only ever handed to a call, and GlobalEscape as
 // soon as any leak is seen.  Reason names the first decisive escape.
+//
+// M3: also reports whether the object has any reference-typed own-field store
+// via Out_HasRefField.  The scalar-replacement transform consumes this flag to
+// exclude objects whose fields include a ptr addrspace(1) (the collector must
+// still trace those references, so stack-allocation is unsafe for them).  The
+// header stores (mark word = i64, klass = i64 after narrow-klass encoding) do
+// NOT trigger the flag because their value types are integers.
 YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &DL,
-                                   const Function *F, const char *&Reason) {
+                                   const Function *F, const char *&Reason,
+                                   bool &Out_HasRefField) {
+  Out_HasRefField = false;
   SmallVector<const User *, 32> Work;
   for (const User *U : Anchor->users())
     Work.push_back(U);
@@ -193,6 +208,9 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
       }
       // A store whose address derives from the anchor writes INTO our object:
       // local.  (A self-referential field store stays local too.)
+      if (IntoObject && Val->getType()->isPointerTy() &&
+          Val->getType()->getPointerAddressSpace() == 1)
+        Out_HasRefField = true;
       continue;
     }
 
@@ -316,6 +334,336 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
   return YuhuEscapeState::NoEscape;
 }
 
+// M3 scalar-replacement transform: replace a NoEscape primitive-only heap
+// allocation with a stack alloca (in the same addrspace as the original oop)
+// so the TLAB bump / Eden CAS / slow-path call become dead and the field
+// stores operate on stack memory.
+//
+// After this function returns:
+//   - The anchor (phi or load) has zero uses.
+//   - The fast_object phi (if any) has zero uses.
+//   - All downstream GEPs/stores/loads reference the AS1 alloca directly
+//     (no addrspacecast instruction is created).
+//   - The fast-path heap-reservation side effects tagged !yuhu.alloc_fastpath
+//     (TLAB bump store, shared-Eden CAS, heap-body memset) are erased so Eden
+//     top is not advanced past an uninitialized region -- otherwise the next
+//     Universe::verify trips Klass::decode_klass_not_null(0).
+//   - The slow-path allocation call (tagged !yuhu.alloc_slowpath) is erased.
+//   - Subsequent ADCE+SROA+DSE+SimplifyCFG clean up the dead allocation code.
+//
+// Safety: the caller guarantees the anchor is NoEscape and primitive-only.
+// NoEscape means: no return, no call-arg leak, no foreign store, no
+// exception-handler reach.  Primitive-only means: every own-field store
+// writes a non-pointer value (i32/i64/float/double/etc), so the GC does not
+// need to trace any field of the object.  Together these ensure the object
+// is invisible to both the caller (no escape) and the collector (no oop
+// fields), making stack placement safe.
+
+// M3: check whether an anchor is safe to scalar-replace by SROA.
+// The only patterns we can NOT fix are CallBase/InvokeInst users that
+// directly consume the anchor (those would leak the pointer) and init_confined
+// calls (the callee stores through the pointer but SROA cannot see inside).
+// Phi chains and value-stores are handled by the transform (transitive RAUW +
+// null substitution), so we just exclude cases where the object pointer is
+// passed to an external call.
+static bool isSROAPromotable(const llvm::Value *Anchor) {
+  for (const llvm::User *U : Anchor->users()) {
+    if (llvm::isa<llvm::GetElementPtrInst>(U))
+      continue;
+    if (llvm::isa<llvm::BitCastInst>(U) || llvm::isa<llvm::AddrSpaceCastInst>(U))
+      continue;
+    if (llvm::isa<llvm::PtrToIntInst>(U))
+      continue;
+    if (llvm::isa<llvm::ICmpInst>(U))
+      continue;
+    if (llvm::isa<llvm::StoreInst>(U))
+      continue;  // spill: value operand replaced with null in transform
+    if (llvm::isa<llvm::PHINode>(U))
+      continue;  // loop-carried: transitively RAUW'd in transform
+    // Anything else (CallBase, InvokeInst, Select, etc.) is conservatively
+    // rejected.  In particular, init_confined calls pass the anchor as an
+    // argument to a non-inlined initializer whose stores SROA cannot trace.
+    return false;
+  }
+  return true;
+}
+
+static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Function &F, unsigned Idx) {
+  LLVMContext &Ctx = F.getContext();
+  llvm::Type *Int8Ty = llvm::Type::getInt8Ty(Ctx);
+  llvm::PointerType *AS1 = llvm::cast<llvm::PointerType>(Anchor->getType());  // addrspace(1)
+  unsigned AS = AS1->getAddressSpace();
+
+  // Diagnostic helper: writes the whole module (so metadata attachments
+  // serialize too) to a per-step file after each major mutation inside
+  // scalarReplace.  Gated on YuhuDumpIRToFile (same flag as the pre/post
+  // raw dumps), so it fires exactly when the surrounding dumps are
+  // requested and never in production runs.  The critical question we
+  // are answering is whether step 5's transitive phi RAUW reaches the
+  // loop-carried h-phi, and whether step 6's icmp-fold sees the fold
+  // target as Alloca (correct) or as a null-derived load (the bug).
+  // File naming mirrors the raw / RS4GC dumps: `_tmp_yuhu_ir_scalar_<fn>_<idx>_<stage>.ll`
+  // (macOS/TCC rewrites the literal /tmp/ prefix into the JVM cwd).
+  auto dump_stage = [&](const char *stage) {
+    if (!YuhuDumpIRToFile)
+      return;
+    std::string fname = std::string("/tmp/yuhu_ir_scalar_") +
+                        F.getName().str() + "_" +
+                        std::to_string(Idx) + "_" + stage + ".ll";
+    for (size_t i = 0; i < fname.length(); i++)
+      if (fname[i] == ':' || fname[i] == '/' || fname[i] == ' ')
+        fname[i] = '_';
+    std::error_code EC;
+    llvm::raw_fd_ostream OS(fname, EC, llvm::sys::fs::OF_Text);
+    if (!EC) {
+      F.getParent()->print(OS, nullptr);
+      OS.flush();
+    }
+    if (YuhuTraceEscapeAnalysis)
+      llvm::errs() << "YuhuScalar: wrote " << fname << "\n";
+  };
+
+  // 1. Create alloca [Size x i8] in entry block directly in addrspace(1),
+  //    8-byte aligned.  By placing the alloca in the same address space as
+  //    the original oop, we avoid any addrspacecast instruction.  SROA
+  //    promotes the alloca into SSA registers without needing to see through
+  //    a cross-AS cast, and RS4GC never encounters an unsupported cast.
+  llvm::BasicBlock &Entry = F.getEntryBlock();
+  llvm::AllocaInst *Alloca = new llvm::AllocaInst(
+      llvm::ArrayType::get(Int8Ty, Size), AS, /*ArraySize=*/nullptr,
+      llvm::Align(8), "scalar_obj");
+  if (!Entry.empty())
+    Alloca->insertBefore(&Entry.front());
+  else
+    Alloca->insertInto(&Entry, Entry.end());
+
+  // 2. Replace all uses of the anchor (the %object phi or slow-path load)
+  //    with the AS1 alloca directly.  No addrspacecast needed.
+  Anchor->replaceAllUsesWith(Alloca);
+  dump_stage("post_step2");
+
+  // 3. Replace all uses of the fast-path allocation value.  In the
+  //    TLAB+Eden phi case this is the %fast_object phi; in the TLAB-only case
+  //    it is the raw tlab_object IntToPtr.  Both carry the initialize-block
+  //    users (ptrtoint/memset chain, mark_addr GEP, klass store).  Replacing
+  //    their uses with Alloca ensures those stores write to the alloca, making
+  //    the allocation instructions dead (ADCE removes them).
+  //    Skip the slow_object incoming: erasing the slow-path call (step 6)
+  //    makes it dead via ADCE.
+  if (llvm::PHINode *ObjPhi = llvm::dyn_cast<llvm::PHINode>(Anchor)) {
+    for (unsigned i = 0, e = ObjPhi->getNumIncomingValues(); i < e; ++i) {
+      llvm::Value *Inc = ObjPhi->getIncomingValue(i);
+      // Skip loads from vm_result (the slow path): those are handled by
+      // erasing the alloc_slowpath call in step 6.
+      if (llvm::LoadInst *LI = llvm::dyn_cast<llvm::LoadInst>(Inc)) {
+        // Check if this load is reachable from a tagged slow-path call by
+        // looking for a dominating store to the same address.  Conservative:
+        // skip anything that is a load to avoid interfering with the thread
+        // register pattern used by get_vm_result.
+        (void)LI;
+        continue;
+      }
+      // Skip constants and arguments.  Only rewrite instruction-derived values
+      // that represent the fast-path allocation.
+      if (llvm::isa<llvm::Constant>(Inc) || llvm::isa<llvm::Argument>(Inc))
+        continue;
+      Inc->replaceAllUsesWith(Alloca);
+    }
+  }
+  dump_stage("post_step3");
+
+  // 3b. Erase fast-path allocation side effects tagged by do_new via
+  //     `!yuhu.alloc_fastpath`: the TLAB bump store, the shared-Eden CAS,
+  //     and the heap-body memset.  None of them take an operand reachable
+  //     through the anchor after InstCombine folds `inttoptr(phi(i64))` on
+  //     the raw bump values, so step 3's RAUW cannot disconnect them from
+  //     the heap.  If left in place, the bump advances thread->tlab_alloc_top
+  //     (or shared Eden top on the CAS path) past a Size-byte region whose
+  //     klass header was redirected to the alloca and whose body was then
+  //     zero-filled by memset; the next Universe::verify iterates [bottom,
+  //     top()) via MutableSpace::verify, hits the zero narrow-klass, and
+  //     aborts with "narrow klass value can never be zero".
+  {
+    llvm::Type *Int1Ty = llvm::Type::getInt1Ty(Ctx);
+    llvm::SmallVector<llvm::Instruction *, 4> Tagged;
+    for (llvm::BasicBlock &BB : F)
+      for (llvm::Instruction &I : BB)
+        if (I.getMetadata("yuhu.alloc_fastpath"))
+          Tagged.push_back(&I);
+    for (llvm::Instruction *I : Tagged) {
+      if (llvm::AtomicCmpXchgInst *CAS =
+              llvm::dyn_cast<llvm::AtomicCmpXchgInst>(I)) {
+        // Replace each extractvalue of the CAS with a constant: index 0
+        // (previous value) → null of its type, index 1 (success flag) →
+        // true so got_heap's br collapses to br initialize under the
+        // trailing SimplifyCFG pass, leaving retry/heap_alloc unreachable.
+        llvm::SmallVector<llvm::ExtractValueInst *, 2> EVs;
+        for (llvm::User *U : CAS->users())
+          if (auto *EV = llvm::dyn_cast<llvm::ExtractValueInst>(U))
+            EVs.push_back(EV);
+        for (llvm::ExtractValueInst *EV : EVs) {
+          llvm::Value *Repl;
+          if (EV->getNumIndices() == 1 && EV->getIndices()[0] == 1)
+            Repl = llvm::ConstantInt::getTrue(Int1Ty);
+          else
+            Repl = llvm::Constant::getNullValue(EV->getType());
+          EV->replaceAllUsesWith(Repl);
+          EV->eraseFromParent();
+        }
+        if (!CAS->use_empty())
+          CAS->replaceAllUsesWith(llvm::UndefValue::get(CAS->getType()));
+        CAS->eraseFromParent();
+      } else {
+        // Plain store (TLAB bump) or llvm.memset call: void result, no SSA
+        // users to fix up, so dropAllReferences + eraseFromParent is enough.
+        I->dropAllReferences();
+        I->eraseFromParent();
+      }
+    }
+  }
+  dump_stage("post_step3b");
+
+  // 4. Erase the ptrtoint→inttoptr→memset chain rooted at Alloca.  do_new()
+  //    zeroes the freshly allocated object via:
+  //      %i = ptrtoint ptr addrspace(1) %fast_object to i64
+  //      %p = inttoptr i64 %i to ptr            (addrspace 0)
+  //      call void @llvm.memset(p, 0, size, align)
+  //    After step 3 redirected %fast_object's users to Alloca, this chain now
+  //    references Alloca giving it a non-GEP user.  SROA cannot promote the
+  //    alloca past a ptrtoint, so we must erase the chain unconditionally; the
+  //    explicit field stores (mark word, klass, Java fields) already cover
+  //    every live byte.
+  {
+    llvm::SmallVector<llvm::PtrToIntInst *, 4> PTIs;
+    for (llvm::User *U : Alloca->users())
+      if (auto *PTI = llvm::dyn_cast<llvm::PtrToIntInst>(U))
+        PTIs.push_back(PTI);
+    for (llvm::PtrToIntInst *PTI : PTIs) {
+      llvm::SmallVector<llvm::IntToPtrInst *, 2> ITOs;
+      for (llvm::User *U : PTI->users())
+        if (auto *ITO = llvm::dyn_cast<llvm::IntToPtrInst>(U))
+          ITOs.push_back(ITO);
+      for (llvm::IntToPtrInst *ITO : ITOs) {
+        // Erase llvm intrinsic users (memset) of this inttoptr.
+        llvm::SmallVector<llvm::CallInst *, 2> MSCs;
+        for (llvm::User *U : ITO->users())
+          if (auto *CI = llvm::dyn_cast<llvm::CallInst>(U))
+            if (CI->getCalledFunction() &&
+                CI->getCalledFunction()->getName().starts_with("llvm."))
+              MSCs.push_back(CI);
+        for (llvm::CallInst *CI : MSCs)
+          CI->eraseFromParent();
+        // Now ITO should have no remaining users.
+        if (ITO->use_empty())
+          ITO->eraseFromParent();
+      }
+      if (PTI->use_empty()) {
+        PTI->dropAllReferences();
+        PTI->eraseFromParent();
+      }
+    }
+  }
+  dump_stage("post_step4");
+
+  // 5. Transitive phi-chain elimination.  The local-variable phis created by
+  //    the interpreter loop carry the object pointer across iterations.  After
+  //    RAUW, those phis have Alloca as an incoming value (or transitively derive
+  //    from another such phi).  Since the pointer is loop-invariant (allocated
+  //    once, never overwritten), every phi in the chain is redundant: replace
+  //    all their uses with Alloca directly, making them dead.
+  {
+    llvm::SmallVector<llvm::PHINode *, 8> Worklist;
+    llvm::SmallPtrSet<llvm::PHINode *, 8> Visited;
+    for (llvm::User *U : Alloca->users())
+      if (auto *PN = llvm::dyn_cast<llvm::PHINode>(U))
+        if (Visited.insert(PN).second)
+          Worklist.push_back(PN);
+    while (!Worklist.empty()) {
+      llvm::PHINode *PN = Worklist.pop_back_val();
+      PN->replaceAllUsesWith(Alloca);
+      // After RAUW, PN is dead.  Other phis that used PN now use Alloca,
+      // so re-scan Alloca's users for newly-appeared phis.
+      for (llvm::User *U : Alloca->users())
+        if (auto *NP = llvm::dyn_cast<llvm::PHINode>(U))
+          if (Visited.insert(NP).second)
+            Worklist.push_back(NP);
+    }
+  }
+  dump_stage("post_step5");
+
+  // 6. Nullify spill stores and fold ICmp null-checks where Alloca is the
+  //    non-address operand.  Spill stores write the oop pointer into frame
+  //    slots for deopt; after scalar replacement the object lives on the
+  //    stack, so the slot is meaningless.  ICmp null-checks on a non-null
+  //    alloca fold based on the predicate (`eq` → false, `ne` → true); the
+  //    typical Yuhu do_zero_check shape is `icmp eq %x, null` branching to
+  //    zero: on true, so the fold must be false to keep the not_zero: path.
+  //    Folding removes the last non-GEP users of Alloca.
+  {
+    llvm::Constant *Null = llvm::ConstantPointerNull::get(AS1);
+
+    // Collect all non-GEP users of Alloca in one pass, then fix them.
+    // Step 5 RAUW'd phis; those dead phis still reference Alloca as an incoming
+    // operand but have zero users — ADCE will remove them later.  Ignore them.
+    llvm::SmallVector<llvm::StoreInst *, 8> ValStores;
+    llvm::SmallVector<llvm::ICmpInst *, 4> NullChecks;
+    for (llvm::User *U : Alloca->users()) {
+      if (auto *SI = llvm::dyn_cast<llvm::StoreInst>(U)) {
+        if (SI->getValueOperand() == Alloca)
+          ValStores.push_back(SI);
+      } else if (auto *IC = llvm::dyn_cast<llvm::ICmpInst>(U)) {
+        NullChecks.push_back(IC);
+      }
+      // Ignore PHINodes: dead phis are handled by ADCE.
+    }
+    for (llvm::StoreInst *SI : ValStores)
+      SI->setOperand(0, Null);  // operand 0 = stored value
+    // Choose the folded constant per predicate: the alloca is never null,
+    // so `icmp eq alloca, null` is false (do_zero_check's typical shape --
+    // Yuhu's zero: arm is taken when the predicate is true, i.e. when X *is*
+    // null) and `icmp ne alloca, null` is true.  Folding both to `true` from
+    // an earlier revision inverted the check and turned every scalarized
+    // getfield into an unconditional throw_NullPointerException, erasing the
+    // entire loop body under the trailing SimplifyCFG.
+    llvm::Value *False =
+        llvm::ConstantInt::getFalse(llvm::Type::getInt1Ty(Ctx));
+    llvm::Value *True =
+        llvm::ConstantInt::getTrue(llvm::Type::getInt1Ty(Ctx));
+    for (llvm::ICmpInst *IC : NullChecks) {
+      llvm::Value *Fold =
+          (IC->getPredicate() == llvm::ICmpInst::ICMP_EQ) ? False : True;
+      IC->replaceAllUsesWith(Fold);
+    }
+  }
+  dump_stage("post_step6");
+
+  // 7. Erase the slow-path allocation call.  The call is void-returning (it
+  //    writes to thread->vm_result which the now-dead load read back), so it
+  //    has no SSA value users.  We find it via its metadata tag.
+  llvm::SmallVector<llvm::CallInst *, 2> SlowCalls;
+  for (llvm::BasicBlock &BB : F) {
+    for (llvm::Instruction &I : BB) {
+      if (auto *CI = llvm::dyn_cast<llvm::CallInst>(&I))
+        if (CI->getMetadata("yuhu.alloc_slowpath"))
+          SlowCalls.push_back(CI);
+    }
+  }
+  for (llvm::CallInst *CI : SlowCalls) {
+    // Detach argument operands (may be inline-constant klass metadata) then
+    // erase.  The exception-check that follows in the same block reads from
+    // thread fields independent of this call; it becomes unreachable once
+    // ADCE + SimplifyCFG remove the dead phi predecessors.
+    CI->dropAllReferences();
+    CI->eraseFromParent();
+  }
+  dump_stage("post_step7");
+
+  if (YuhuTraceEscapeAnalysis) {
+    errs() << "YuhuScalarReplace: " << F.getName()
+           << "  replaced " << Size << "-byte allocation with alloca\n";
+  }
+}
+
 } // end anonymous namespace
 
 namespace llvm {
@@ -326,6 +674,10 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     return PreservedAnalyses::all();
 
   unsigned Total = 0, NoEsc = 0, ArgEsc = 0, GlobEsc = 0;
+
+  // Collect NoEscape+primitive allocations for the M3 transform.
+  struct Candidate { Instruction *Anchor; uint64_t Size; };
+  SmallVector<Candidate, 4> ScalarCandidates;
 
   for (Instruction &I : instructions(F)) {
     MDNode *Tag = I.getMetadata("yuhu.new");
@@ -342,17 +694,30 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     }
 
     const char *Reason = "n/a";
-    YuhuEscapeState St = classifyAllocation(&I, F.getDataLayout(), &F, Reason);
+    bool HasRefField = false;
+    YuhuEscapeState St = classifyAllocation(&I, F.getDataLayout(), &F, Reason, HasRefField);
     switch (St) {
       case YuhuEscapeState::NoEscape:   ++NoEsc; break;
       case YuhuEscapeState::ArgEscape:  ++ArgEsc; break;
       default:                          ++GlobEsc; break;
     }
 
+    bool primitiveOnly = !HasRefField;
+    bool willReplace = YuhuScalarReplacement && St == YuhuEscapeState::NoEscape &&
+                       primitiveOnly && isSROAPromotable(&I);
+
     if (YuhuTraceEscapeAnalysis) {
       errs() << "YuhuEscapeAnalysis: " << F.getName() << "  alloc size=" << Size
-             << " -> " << escapeStateName(St) << "  (" << Reason << ")\n";
+             << " -> " << escapeStateName(St);
+      if (willReplace)
+        errs() << "  (primitive-only, scalar-replaced)";
+      else
+        errs() << "  (" << Reason << ")";
+      errs() << "\n";
     }
+
+    if (willReplace)
+      ScalarCandidates.push_back({&I, Size});
   }
 
   if (YuhuTraceEscapeAnalysis && Total > 0) {
@@ -361,8 +726,19 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
            << " ArgEscape, " << GlobEsc << " GlobalEscape\n";
   }
 
-  // Analysis-only milestone: the IR is untouched, so everything is preserved.
-  return PreservedAnalyses::all();
+  if (ScalarCandidates.empty())
+    return PreservedAnalyses::all();
+
+  // M3 scalar-replacement transform: rewrite each candidate from a heap
+  // allocation into a stack alloca + SROA.  See the plan file and the
+  // YuhuScalarReplacement flag description for the full contract.
+  // Idx keeps per-candidate IR dumps distinct when a method has several
+  // scalarizable allocations (otherwise every dump overwrites the last).
+  for (unsigned Idx = 0; Idx < ScalarCandidates.size(); ++Idx)
+    scalarReplace(ScalarCandidates[Idx].Anchor, ScalarCandidates[Idx].Size,
+                  F, Idx);
+
+  return PreservedAnalyses::none();
 }
 
 } // end namespace llvm

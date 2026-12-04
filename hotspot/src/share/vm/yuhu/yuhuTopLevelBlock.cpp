@@ -2725,7 +2725,18 @@ void YuhuTopLevelBlock::do_new() {
       tlab_object = builder()->CreateIntToPtr(
         old_top, YuhuType::oop_addrspace1_type(), "tlab_object"); // FIXED - tlab object is still in Eden, part of heap, should GC
 
-      builder()->CreateStore(new_top, top_addr);
+      // M3: tag the TLAB bump store so YuhuEscapeAnalysisPass can erase it
+      // during scalar replacement.  A plain RAUW of %fast_object does not
+      // reach this store (its operands are raw i64s and a thread-field
+      // address), and ADCE cannot drop it either because it is a memory
+      // write to a location outside the alloc's own address range.  If it
+      // survives, Eden's top is advanced past 24 (or Size) zero bytes that
+      // the klass-store redirection leaves without a header, and the next
+      // Universe::verify trips Klass::decode_klass_not_null(0).
+      llvm::StoreInst *TlabBump = builder()->CreateStore(new_top, top_addr);
+      if (YuhuEscapeAnalysis)
+        TlabBump->setMetadata("yuhu.alloc_fastpath",
+          MDNode::get(builder()->getContext(), {}));
       builder()->CreateBr(initialize);
 
       if (allow_shared_alloc) {
@@ -2776,6 +2787,12 @@ void YuhuTopLevelBlock::do_new() {
 #endif
       // Extract the success flag from the result (second element of the struct)
       Value *success = builder()->CreateExtractValue(check, 1, "success");
+      // M3: tag the shared-Eden CAS with the same alloc_fastpath marker used
+      // by the TLAB bump; scalarReplace RAUWs it with {0, true} so the CAS
+      // is skipped without leaving a dangling extractvalue.
+      if (YuhuEscapeAnalysis)
+        llvm::cast<llvm::Instruction>(check)->setMetadata("yuhu.alloc_fastpath",
+          MDNode::get(builder()->getContext(), {}));
       builder()->CreateCondBr(success, initialize, retry);
     } // allow_shared_alloc
 
@@ -2800,10 +2817,18 @@ void YuhuTopLevelBlock::do_new() {
       Value* fast_object_int = builder()->CreatePtrToInt(fast_object, YuhuType::intptr_type());
       Value* memset_ptr = builder()->CreateIntToPtr(fast_object_int, PointerType::getUnqual(YuhuType::jbyte_type()));
 
-    builder()->CreateMemset(memset_ptr,
+    // M3: tag the heap-body memset.  InstCombine folds
+    // `inttoptr(phi(i64))` before scalarReplace runs, so the memset target
+    // is not Alloca-derived by the time step 3 completes; the tag is the
+    // only handle the transform has to erase it (leaving the zeros in
+    // place would still corrupt Eden after the bump survives).
+    llvm::CallInst *ZeroInit = builder()->CreateMemset(memset_ptr,
       LLVMValue::jbyte_constant(0),
       LLVMValue::jint_constant(size_in_bytes),
       LLVMValue::jint_constant(HeapWordSize));
+    if (YuhuEscapeAnalysis)
+      ZeroInit->setMetadata("yuhu.alloc_fastpath",
+        MDNode::get(builder()->getContext(), {}));
 
     Value *mark_addr = builder()->CreateAddressOfStructEntry(
       fast_object, in_ByteSize(oopDesc::mark_offset_in_bytes()),
@@ -2833,12 +2858,20 @@ void YuhuTopLevelBlock::do_new() {
   // The slow path
   // Option A: pass resolved Klass* directly (the same constant used by the
   // fast path above on line ~1964), instead of the cp index.
-  call_vm(
+  llvm::CallInst* slow_alloc_call = call_vm(
     builder()->new_instance(),
     builder()->CreateInlineMetadata(klass, YuhuType::klass_type()),
     EX_CHECK_FULL);
   slow_object = get_vm_result();
   got_slow = builder()->GetInsertBlock();
+
+  // M3: tag the slow-path allocation call so YuhuEscapeAnalysisPass can
+  // identify and erase it during scalar replacement (ADCE cannot remove a
+  // side-effectful call without an explicit hint).  Emitted only when the
+  // escape-analysis feature is on, preserving byte-identical IR off-path.
+  if (YuhuEscapeAnalysis)
+    slow_alloc_call->setMetadata("yuhu.alloc_slowpath",
+      MDNode::get(builder()->getContext(), {}));
 
   // Push the object
   if (push_object) {
