@@ -648,32 +648,71 @@ fi
 ir_collect "$IR9_DIR"
 
 # localPrim IR must contain an alloca (the scalarized object).
-localprim9=$(ls "$IR9_DIR"/localPrim__tmp_yuhu_ir_*.ll 2>/dev/null | grep -v RS4GC | head -1)
-if [ -n "$localprim9" ]; then
-    if grep -q 'scalar_obj\|alloca' "$localprim9"; then
-        echo "PASS: localPrim IR contains alloca (scalarized object)"
-    else
-        echo "FAIL: localPrim IR missing alloca (transform did not fire?)"
-        overall_rc=1
+# Post-transform shape is only visible in the RS4GC dump (EA runs inside
+# runGCPasses; the raw dump is pre-EA and legitimately still shows
+# fast_object + !yuhu.new).  A loop method compiles twice (OSR variant _1
+# at the backedge, normal variant _2 at bci 0), and `ls | head -1` picks by
+# string order, silently landing on the OSR variant whose `extended_sp`
+# alloca matches the pattern for the wrong reason.  Iterate every RS4GC dump
+# and PASS only if at least one shows the post-scalarization signature.
+localprim9_any=0
+localprim9_had_scalar=0
+while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    localprim9_any=1
+    if grep -q 'alloca ' "$f" && ! grep -q 'fast_object' "$f"; then
+        localprim9_had_scalar=1
+        break
     fi
-    # Allocation fast/slow path should be gone after ADCE: no fast_object phi.
-    if grep -q 'fast_object' "$localprim9"; then
-        echo "FAIL: localPrim IR still has fast_object phi (allocation not removed)"
-        overall_rc=1
+done < <(ls "$IR9_DIR"/localPrim__tmp_yuhu_ir_RS4GC_*.ll 2>/dev/null)
+if [ "$localprim9_any" -eq 1 ]; then
+    if [ "$localprim9_had_scalar" -eq 1 ]; then
+        echo "PASS: localPrim RS4GC IR contains alloca without fast_object (scalarized)"
     else
-        echo "PASS: localPrim IR has no fast_object phi (allocation removed)"
+        echo "FAIL: localPrim RS4GC IR never shows the scalarized shape (transform did not fire?)"
+        overall_rc=1
     fi
 else
-    echo "SKIP: no dumped IR for localPrim in scenario 9"
+    echo "SKIP: no RS4GC IR dump for localPrim in scenario 9"
+fi
+
+# The scalarized variant must have lost the fast_object phi and the
+# !yuhu.new tag.  Same file set as above; separated so the two failure
+# modes (transform not firing vs. partially firing) are distinguishable.
+localprim9_nofast=0
+while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    if grep -q 'alloca ' "$f" && ! grep -q 'fast_object' "$f" && ! grep -q 'yuhu.new' "$f"; then
+        localprim9_nofast=1
+        echo "PASS: localPrim RS4GC IR has no fast_object phi or !yuhu.new tag (allocation removed)"
+        break
+    fi
+done < <(ls "$IR9_DIR"/localPrim__tmp_yuhu_ir_RS4GC_*.ll 2>/dev/null)
+if [ "$localprim9_nofast" -eq 0 ] && [ "$localprim9_any" -eq 1 ]; then
+    echo "FAIL: localPrim scalarized RS4GC variant still has fast_object or !yuhu.new"
+    overall_rc=1
 fi
 
 # viaRefCtor IR must NOT be scalarized (RefHolder has a reference field).
-refctor9=$(ls "$IR9_DIR"/viaRefCtor__tmp_yuhu_ir_*.ll 2>/dev/null | grep -v RS4GC | head -1)
-if [ -n "$refctor9" ]; then
-    if grep -q 'fast_object' "$refctor9"; then
-        echo "PASS: viaRefCtor IR keeps heap allocation (ref-field excluded)"
+# The OSR variant legitimately lacks fast_object (entry_bci past the
+# allocation), so `head -1` was reporting a false FAIL on it.  Iterate
+# every RS4GC dump of the normal variant and require at least one to
+# retain the heap allocation shape.
+refctor_any=0
+refctor_kept=0
+while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    refctor_any=1
+    if grep -q 'fast_object' "$f"; then
+        refctor_kept=1
+        break
+    fi
+done < <(ls "$IR9_DIR"/viaRefCtor__tmp_yuhu_ir_RS4GC_*.ll 2>/dev/null)
+if [ "$refctor_any" -eq 1 ]; then
+    if [ "$refctor_kept" -eq 1 ]; then
+        echo "PASS: viaRefCtor RS4GC IR keeps heap allocation (ref-field excluded)"
     else
-        echo "FAIL: viaRefCtor IR missing fast_object (incorrectly transformed?)"
+        echo "FAIL: viaRefCtor RS4GC IR missing fast_object (incorrectly transformed?)"
         overall_rc=1
     fi
 fi
