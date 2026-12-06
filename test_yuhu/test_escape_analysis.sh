@@ -193,7 +193,7 @@ overall_rc=0
 # Scenario 1: stock JVM baseline — fixture oracle self-consistent.
 # ===========================================================================
 LOG1="$TMP_DIR/scenario1.log"
-echo "=== [1/9] Baseline (stock JVM, no Yuhu flags) ==="
+echo "=== [1/10] Baseline (stock JVM, no Yuhu flags) ==="
 ir_clean
 "$JAVA" -cp . com.example.EscAnalysisTest > "$LOG1" 2>&1
 rc=$?
@@ -229,7 +229,7 @@ echo ""
 # ===========================================================================
 LOG2="$TMP_DIR/scenario2.log"
 IR2_DIR="$TMP_DIR/ir_off"
-echo "=== [2/9] CONTROL: -YuhuEscapeAnalysis ==="
+echo "=== [2/10] CONTROL: -YuhuEscapeAnalysis ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:-YuhuEscapeAnalysis \
     -cp . com.example.EscAnalysisTest > "$LOG2" 2>&1
@@ -270,7 +270,7 @@ echo ""
 # ===========================================================================
 LOG3="$TMP_DIR/scenario3.log"
 IR3_DIR="$TMP_DIR/ir_on"
-echo "=== [3/9] TEST: +YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis ==="
+echo "=== [3/10] TEST: +YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
     -cp . com.example.EscAnalysisTest > "$LOG3" 2>&1
@@ -340,7 +340,7 @@ echo ""
 # Classification is semantically transparent; oracle must still hold.
 # ===========================================================================
 LOG4="$TMP_DIR/scenario4.log"
-echo "=== [4/9] STRESS: +YuhuEscapeAnalysis +DeoptimizeALot ==="
+echo "=== [4/10] STRESS: +YuhuEscapeAnalysis +DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:+YuhuEscapeAnalysis -XX:+DeoptimizeALot \
     -cp . com.example.EscAnalysisTest > "$LOG4" 2>&1
@@ -355,7 +355,7 @@ echo ""
 # ===========================================================================
 LOG5="$TMP_DIR/scenario5.log"
 IR5_DIR="$TMP_DIR/ir_inline_on"
-echo "=== [5/9] M3-pre TEST: +YuhuInlineInitializers ==="
+echo "=== [5/10] M3-pre TEST: +YuhuInlineInitializers ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -425,7 +425,7 @@ echo ""
 # Inlined <init> must not corrupt the deopt bundles or inline-tree replay.
 # ===========================================================================
 LOG6="$TMP_DIR/scenario6.log"
-echo "=== [6/9] M3-pre STRESS: +YuhuInlineInitializers +DeoptimizeALot ==="
+echo "=== [6/10] M3-pre STRESS: +YuhuInlineInitializers +DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuInlineInitializers -XX:+DeoptimizeALot \
@@ -444,7 +444,7 @@ echo ""
 # ===========================================================================
 LOG7="$TMP_DIR/scenario7.log"
 IR7_DIR="$TMP_DIR/ir_broad_on"
-echo "=== [7/9] M3-pre+ BROAD-GATE TEST ==="
+echo "=== [7/10] M3-pre+ BROAD-GATE TEST ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -535,7 +535,7 @@ echo ""
 # ===========================================================================
 LOG8="$TMP_DIR/scenario8.log"
 IR8_DIR="$TMP_DIR/ir_broad_off"
-echo "=== [8/9] M3-pre+ BROAD-GATE FLAG-OFF CONTROL ==="
+echo "=== [8/10] M3-pre+ BROAD-GATE FLAG-OFF CONTROL ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -626,7 +626,7 @@ echo ""
 # ===========================================================================
 LOG9="$TMP_DIR/scenario9.log"
 IR9_DIR="$TMP_DIR/ir_scalar_on"
-echo "=== [9/9] M3 SCALAR REPLACEMENT TEST ==="
+echo "=== [9/10] M3 SCALAR REPLACEMENT TEST ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -727,9 +727,64 @@ fi
 echo ""
 
 # ===========================================================================
+# Scenario 10: M4.1 scalar-replacement + DeoptimizeALot stress.
+#
+# Purpose: prove that with DeoptimizeALot the JVM does not crash and the
+# EscAnalysisTest oracle is preserved when YuhuScalarReplacement is on.
+#
+# Scope (M4.1): this scenario keeps -YuhuInlineInitializers OFF so the
+# fixture's `new X()` + field-store shape stays NoEscape but is NOT
+# SROA-promotable (the still-present <init> call user blocks promotion),
+# so no candidate is actually scalarized in this configuration.  The test
+# therefore validates the SAFE FALLBACK path of the recorder: EA step 8
+# attaches nothing, describe_scope builds no ObjectValue, the OopMap
+# mirror-partition (m41d1) reduces to its pre-M4.1 form, and the
+# DeoptimizeALot unpack reads the unmodified interpreter slots.
+#
+# A positive-proof of ObjectValue reconstruction at deopt requires the
+# inlined-anchor tracking extension planned as M4.2; once that lands this
+# scenario will be flipped to +YuhuInlineInitializers and tightened to
+# assert `scalar-replaced` plus a non-null ObjectValue pool dump.
+# ===========================================================================
+LOG10="$TMP_DIR/scenario10.log"
+echo "=== [10/10] M4.1 SCALAR REPLACEMENT + DeoptimizeALot ==="
+ir_clean
+"$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
+    -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
+    -XX:-YuhuInlineInitializers \
+    -XX:+YuhuScalarReplacement \
+    -XX:+DeoptimizeALot \
+    -cp . com.example.EscAnalysisTest > "$LOG10" 2>&1
+rc=$?
+pass_fail "scalar replacement + DeoptimizeALot (safe fallback)" "$LOG10" $rc || overall_rc=1
+
+# Any JVM crash or fatal error in the log means the recorder/EA pipeline is
+# misconfigured for the no-scalarization path.  pass_fail's rc=0 already
+# covers hard crashes; scan for the assert / RecoverableError markers too so
+# a soft failure is reported.
+if grep -qE "assert|Internal Error|SIGSEGV|Fatal|recovered error" "$LOG10"; then
+    echo "FAIL: deopt reconstruction error markers present in scenario 10 log"
+    grep -E "assert|Internal Error|SIGSEGV|Fatal|recovered error" "$LOG10" | head -5
+    overall_rc=1
+else
+    echo "PASS: no deopt reconstruction error markers under DeoptimizeALot"
+fi
+
+# EA classification must still be reported (proves the pass ran under
+# deopt pressure rather than being skipped).  No scalar-replaced assertion
+# here -- that lives in scenario 9 and (post-M4.2) will move here.
+if grep -q "YuhuEscapeAnalysis: " "$LOG10"; then
+    echo "PASS: escape-analysis trace present under DeoptimizeALot"
+else
+    echo "FAIL: no escape-analysis trace lines under DeoptimizeALot"
+    overall_rc=1
+fi
+echo ""
+
+# ===========================================================================
 echo ""
 if [ "$overall_rc" -eq 0 ]; then
-    echo "test_escape_analysis.sh: ALL 9 SCENARIOS PASSED"
+    echo "test_escape_analysis.sh: ALL 10 SCENARIOS PASSED"
 else
     echo "test_escape_analysis.sh: FAILURES DETECTED (rc=$overall_rc)"
 fi

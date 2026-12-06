@@ -17,6 +17,17 @@
 #include "precompiled.hpp"
 #include "yuhu/yuhuEscapeAnalysis.hpp"
 #include "yuhu/yuhu_globals.hpp"
+// M4.1: attach scalar-replaced field values as LLVM "deopt" operand bundles
+// on every deopt-capable call site and record the per-site MirrorFieldInfo
+// side table for the debug-information recorder.  The recorder header only
+// forward-declares llvm::Module, so its include order relative to the raw
+// LLVM headers below is unconstrained.
+#include "yuhu/yuhuDebugInformationRecorder.hpp"
+#include "oops/oop.hpp"          // oopDesc::mark_offset_in_bytes, klass_offset_in_bytes
+#include "memory/universe.hpp"    // UseCompressedClassPointers
+#include "utilities/globalDefinitions.hpp" // BasicType (T_INT/T_LONG/...) and sizeof(narrowKlass)
+#include "runtime/thread.hpp"     // Thread::current()->resource_area()
+#include "memory/resourceArea.hpp" // ResourceObj / ResourceMark
 
 // Raw LLVM headers stay after every HotSpot include (house rule documented in
 // yuhuInvariants.cpp): a raw LLVM header pulls <cassert> and would clobber
@@ -388,6 +399,151 @@ static bool isSROAPromotable(const llvm::Value *Anchor) {
   return true;
 }
 
+// -----------------------------------------------------------------------------
+// M4.1 helpers: mirror-field enumeration + deopt operand bundle attachment.
+// -----------------------------------------------------------------------------
+
+// Byte offsets of an oop header are NOT Java fields; anything stored below
+// `header_size` in a candidate alloca is either the mark word written by
+// do_new's init_confined fast path or the narrow-Klass / Klass* slot.  Both
+// vanish after SROA anyway (their values are undef once the allocation
+// itself is dead) but the recorder would mis-attribute them as fields if we
+// enumerated them, so filter at offset level.
+static unsigned oopHeaderSize() {
+  return (unsigned)(oopDesc::klass_offset_in_bytes() +
+                    (UseCompressedClassPointers ? sizeof(narrowKlass)
+                                                : sizeof(Klass*)));
+}
+
+// Follow `Ptr` through GEP / bitcast / addrspacecast chains rooted at `Alloca`
+// and accumulate the constant byte offset.  Returns false if any step is
+// non-constant or the chain leaves `Alloca`.  Only used to attribute a Store
+// back to a specific field offset within a candidate alloca.
+static bool constantOffsetFromAlloca(llvm::Value *Ptr,
+                                     llvm::AllocaInst *Alloca,
+                                     uint64_t &OutBytes) {
+  int64_t Accum = 0;
+  const llvm::DataLayout &DL = Alloca->getModule()->getDataLayout();
+  while (Ptr) {
+    if (Ptr == Alloca) {
+      OutBytes = (uint64_t)Accum;
+      return true;
+    }
+    if (auto *G = llvm::dyn_cast<llvm::GetElementPtrInst>(Ptr)) {
+      llvm::APInt Delta(64, 0);
+      if (!G->accumulateConstantOffset(DL, Delta))
+        return false;
+      Accum += Delta.getSExtValue();
+      Ptr = G->getPointerOperand();
+      continue;
+    }
+    if (auto *B = llvm::dyn_cast<llvm::BitCastInst>(Ptr)) {
+      Ptr = B->getOperand(0);
+      continue;
+    }
+    if (auto *A = llvm::dyn_cast<llvm::AddrSpaceCastInst>(Ptr)) {
+      Ptr = A->getOperand(0);
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+// LLVM Type -> JVM BasicType.  M4.1 is primitive-only, so pointers never
+// reach this helper; the reference-typed-fields case is deferred to m41g1.
+// Ambiguities (i1 vs i8 vs i16, i32 vs float-bitcast) resolve to a
+// width-matching BasicType; the recorder's LocationValue builder keys off
+// the width and the deopt blob's read is width-based, so a T_SHORT/T_CHAR
+// or T_BYTE/T_BOOLEAN swap is bit-exact.
+static uint8_t basicTypeFromLLVMType(llvm::Type *T) {
+  if (T->isFloatTy())  return (uint8_t)T_FLOAT;
+  if (T->isDoubleTy()) return (uint8_t)T_DOUBLE;
+  if (T->isIntegerTy()) {
+    switch (T->getIntegerBitWidth()) {
+      case 1:  return (uint8_t)T_BOOLEAN;
+      case 8:  return (uint8_t)T_BYTE;
+      case 16: return (uint8_t)T_SHORT;
+      case 32: return (uint8_t)T_INT;
+      case 64: return (uint8_t)T_LONG;
+      default: return (uint8_t)T_ILLEGAL;
+    }
+  }
+  return (uint8_t)T_ILLEGAL;
+}
+
+// Append `NewVals` to `CI`'s LLVM "deopt" operand bundle.  LLVM 20 exposes
+// CallBase::setOperandBundleAt for replacement but has no API to *add* a
+// bundle or to *extend* an existing bundle's operand list, so we recreate
+// the CallInst: preserve every non-deopt bundle as-is, concatenate the
+// pre-existing deopt operands (CreateExperimentalDeoptimize attaches an
+// empty one already, so this is a no-op merge) with NewVals in order, then
+// rebuild via CallInst::Create using the FunctionType-leading overload
+// (memory 8e04ddb5: the callee-typed overload fails the "Called function
+// must be a pointer!" verifier check for intrinsic callees).  Call-site
+// attributes (statepoint-id among them), calling convention and attached
+// metadata (!yuhu.alloc_slowpath etc.) are copied so downstream passes
+// still see them.  EA runs strictly before RS4GC, so every CallBase here
+// is a plain CallInst -- never llvm.experimental.gc.statepoint -- and
+// recreation is safe.
+static llvm::CallInst *appendDeoptBundle(llvm::CallInst *CI,
+                                         llvm::ArrayRef<llvm::Value *> NewVals) {
+  assert(!NewVals.empty(), "M4.1: no values to attach");
+
+  llvm::SmallVector<llvm::OperandBundleDef, 2> Existing;
+  CI->getOperandBundlesAsDefs(Existing);
+
+  llvm::SmallVector<llvm::Value *, 8> DeoptVals;
+  llvm::SmallVector<llvm::OperandBundleDef, 2> Kept;
+  for (const llvm::OperandBundleDef &D : Existing) {
+    if (D.getTag() == "deopt") {
+      for (llvm::Value *V : D.inputs())
+        DeoptVals.push_back(V);
+    } else {
+      Kept.push_back(D);
+    }
+  }
+  for (llvm::Value *V : NewVals)
+    DeoptVals.push_back(V);
+  Kept.push_back(llvm::OperandBundleDef("deopt", DeoptVals));
+
+  llvm::SmallVector<llvm::Value *, 8> Args;
+  for (unsigned I = 0, E = CI->arg_size(); I != E; ++I)
+    Args.push_back(CI->getArgOperand(I));
+
+  llvm::CallInst *NewCI = llvm::CallInst::Create(
+      CI->getFunctionType(), CI->getCalledOperand(), Args, Kept,
+      CI->getName(), CI);
+  NewCI->setAttributes(CI->getAttributes());
+  NewCI->setCallingConv(CI->getCallingConv());
+  llvm::SmallVector<std::pair<unsigned, llvm::MDNode *>, 4> MDs;
+  CI->getAllMetadata(MDs);
+  for (const auto &KV : MDs)
+    NewCI->setMetadata(KV.first, KV.second);
+
+  CI->replaceAllUsesWith(NewCI);
+  CI->eraseFromParent();
+  return NewCI;
+}
+
+// Read the string-valued "statepoint-id" function-index attribute set by
+// YuhuBuilder::CreateExperimentalDeoptimize and by every AB.addAttribute
+// call site in yuhuTopLevelBlock.cpp.  Returns false if the call lacks the
+// attribute (helper/runtime call not tracked by Yuhu) or the value is not
+// parseable.
+static bool readStatepointId(llvm::CallInst *CI, uint64_t &Out) {
+  if (!CI->getAttributes().hasFnAttr("statepoint-id"))
+    return false;
+  llvm::StringRef S = CI->getAttributeAtIndex(llvm::AttributeList::FunctionIndex,
+                                              "statepoint-id")
+                          .getValueAsString();
+  long long V = 0;
+  if (S.getAsInteger(10, V))
+    return false;
+  Out = (uint64_t)V;
+  return true;
+}
+
 static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Function &F, unsigned Idx) {
   LLVMContext &Ctx = F.getContext();
   llvm::Type *Int8Ty = llvm::Type::getInt8Ty(Ctx);
@@ -658,6 +814,144 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
   }
   dump_stage("post_step7");
 
+  // 8. M4.1: attach the object's live primitive fields as LLVM "deopt"
+  //    operand-bundle entries on every deopt-capable call site so the
+  //    recorder can reconstruct the object on Deoptimize / uncommon_trap.
+  //    Enumeration is over stores whose pointer derives from Alloca and whose
+  //    constant byte offset sits at or beyond the oop header (mark word +
+  //    narrow-Klass / Klass*); self-referential oop stores were nullified in
+  //    step 6 and their value operand is now a constant pointer, so the
+  //    primitive-type filter below also rejects them.  Dedupe by offset --
+  //    a loop-carried field is stored from multiple sites; the single mirror
+  //    load we emit reads whatever SROA promotes to the top of the join, so
+  //    one bundle slot per offset is correct.
+  //
+  //    SROA runs after us (see YuhuIRTransformer::runGCPasses order EA ->
+  //    ADCE -> SROA -> DSE -> SimplifyCFG -> RS4GC) and promotes the alloca
+  //    into SSA field values; our load-before-call pattern collapses to a
+  //    direct SSA reference into the bundle (verified offline on the M4.1
+  //    probe: bundle operand becomes `%seed` instead of a load from `%fld1`).
+  //    RS4GC then preserves the "deopt" bundle alongside the new "gc-live"
+  //    bundle it appends, so the flat stackmap Location array we hand to the
+  //    recorder starts with M mirror slots followed by N gc-live slots; the
+  //    recorder's DeoptBundle.mirror_fields carries the M partition count
+  //    implicitly via its length.
+  {
+    struct FieldRecord {
+      uint64_t Offset;
+      llvm::Type *VT;
+      uint8_t BT;
+    };
+    const unsigned HeaderSize = oopHeaderSize();
+    llvm::SmallVector<FieldRecord, 8> FieldList;
+    llvm::DenseSet<uint64_t> SeenOffsets;
+    for (llvm::BasicBlock &BB : F) {
+      for (llvm::Instruction &I : BB) {
+        auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I);
+        if (!SI)
+          continue;
+        uint64_t Off = 0;
+        if (!constantOffsetFromAlloca(SI->getPointerOperand(), Alloca, Off))
+          continue;
+        if (Off < HeaderSize)
+          continue;
+        llvm::Type *VT = SI->getValueOperand()->getType();
+        if (!VT->isIntegerTy() && !VT->isFloatTy() && !VT->isDoubleTy())
+          continue;
+        uint8_t BT = basicTypeFromLLVMType(VT);
+        if (BT == (uint8_t)T_ILLEGAL)
+          continue;
+        if (!SeenOffsets.insert(Off).second)
+          continue;
+        FieldList.push_back({Off, VT, BT});
+      }
+    }
+
+    if (!FieldList.empty()) {
+      YuhuDebugInformationRecorder *rec = YuhuDebugInformationRecorder::get();
+      if (YuhuTraceEscapeAnalysis) {
+        errs() << "YuhuScalarStep8: " << F.getName() << " idx=" << Idx
+               << " fields=" << FieldList.size() << "\n";
+      }
+      // Iterate every statepoint-tagged call.  Skipping call sites that lack
+      // a DeoptBundle (leaf_call / unwind_call) is not merely defensive --
+      // attaching a bundle the recorder never reads back would inflate the
+      // stackmap's Location array with mirror entries no partition formula
+      // accounts for, and the verifier pass in m41e2 would then flag it.
+      for (llvm::BasicBlock &BB : F) {
+        // Snapshot instructions first: appendDeoptBundle erases the old
+        // CallInst and inserts a new one at the same position, which would
+        // invalidate any iterator that steps through BB in-place.
+        llvm::SmallVector<llvm::CallInst *, 8> Calls;
+        for (llvm::Instruction &I : BB)
+          if (auto *CI = llvm::dyn_cast<llvm::CallInst>(&I))
+            Calls.push_back(CI);
+        for (llvm::CallInst *CI : Calls) {
+          if (CI->getParent() == nullptr)
+            continue;  // already erased by a previous candidate's pass
+          uint64_t SiteId = 0;
+          if (!readStatepointId(CI, SiteId))
+            continue;
+          if (rec->lookup_deopt_bundle(SiteId) == nullptr)
+            continue;
+          // Emit one load per field, right before the call.
+          llvm::IRBuilder<> IRB(CI);
+          llvm::SmallVector<llvm::Value *, 8> NewVals;
+          NewVals.reserve(FieldList.size());
+          for (const FieldRecord &FR : FieldList) {
+            llvm::Value *Addr = IRB.CreateConstGEP1_64(Int8Ty, Alloca, FR.Offset);
+            NewVals.push_back(IRB.CreateLoad(FR.VT, Addr));
+          }
+          // Pass now owns NewVals entries via the bundle; do not delete.
+          (void)appendDeoptBundle(CI, NewVals);
+          // Record mirror field descriptors on the DeoptBundle.  Later
+          // candidates in the same compile append their own entries to the
+          // same list; recorder reads bundle->mirror_fields in order to
+          // partition stackmap locations into [mirror ++ gc-live] and to
+          // reconstruct per-object ObjectValues in m41e1.
+          GrowableArray<MirrorFieldInfo *> fields;
+          for (const FieldRecord &FR : FieldList) {
+            fields.append(new (Thread::current()->resource_area())
+                MirrorFieldInfo((int)Idx, (int)FR.Offset, FR.BT));
+          }
+          rec->attach_mirror_fields(SiteId, &fields);
+          // M4.2: read klass mirror pool index from operand 1 of `!yuhu.new`
+          // and slot index from operand 0 of `!yuhu.astore_slot`.  Both are
+          // instruction metadata carried verbatim across LLVM cloning passes
+          // (AlwaysInliner / LoopUnroll / LoopRotate), so this works for
+          // inlined-internal allocations as well as top-level ones.
+          {
+            jobject klass_mirror = NULL;
+            int slot_index = -1;
+            if (auto *AnchorTag = Anchor->getMetadata("yuhu.new")) {
+              if (AnchorTag->getNumOperands() >= 2) {
+                if (auto *CAM = dyn_cast_or_null<ConstantAsMetadata>(AnchorTag->getOperand(1))) {
+                  if (auto *CI = dyn_cast<ConstantInt>(CAM->getValue())) {
+                    int pool_idx = (int)CI->getSExtValue();
+                    klass_mirror = rec->lookup_klass_mirror(pool_idx);
+                  }
+                }
+              }
+            }
+            if (auto *SlotTag = Anchor->getMetadata("yuhu.astore_slot")) {
+              if (SlotTag->getNumOperands() >= 1) {
+                if (auto *CAM = dyn_cast_or_null<ConstantAsMetadata>(SlotTag->getOperand(0))) {
+                  if (auto *CI = dyn_cast<ConstantInt>(CAM->getValue())) {
+                    slot_index = (int)CI->getSExtValue();
+                  }
+                }
+              }
+            }
+            if (klass_mirror != NULL && slot_index >= 0) {
+              rec->attach_scalar_object(SiteId, (int)Idx, klass_mirror, slot_index);
+            }
+          }
+        }
+      }
+    }
+  }
+  dump_stage("post_step8");
+
   if (YuhuTraceEscapeAnalysis) {
     errs() << "YuhuScalarReplace: " << F.getName()
            << "  replaced " << Size << "-byte allocation with alloca\n";
@@ -686,7 +980,9 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     ++Total;
 
     uint64_t Size = 0;
-    if (Tag->getNumOperands() == 1) {
+    // M4.2: `!yuhu.new` now carries (size, klass_pool_idx).  Read size from
+    // operand 0 and tolerate the legacy single-operand shape from older IR.
+    if (Tag->getNumOperands() >= 1) {
       if (const auto *CAM =
               dyn_cast_or_null<ConstantAsMetadata>(Tag->getOperand(0)))
         if (const auto *CI = dyn_cast<ConstantInt>(CAM->getValue()))

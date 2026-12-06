@@ -78,6 +78,7 @@ void YuhuDebugInformationRecorder::init_collections() {
   _symbol_entries = new (_arena) GrowableArray<SymbolEntry*>(_arena, 10, 0, (SymbolEntry*)NULL);
   _edge_entries = new (_arena) GrowableArray<EdgeEntry*>(_arena, 10, 0, (EdgeEntry*)NULL);
   _frame_layout_entries = new (_arena) GrowableArray<FrameLayoutEntry*>(_arena, 10, 0, (FrameLayoutEntry*)NULL);
+  _klass_pool = new (_arena) GrowableArray<jobject>(_arena, 4, 0, (jobject)NULL);
 }
 
 // Reset all data for reuse in next compilation.
@@ -340,6 +341,94 @@ void YuhuDebugInformationRecorder::register_deopt_bundle(uint64_t statepoint_id,
     for (int i = 0; i < expressions_basic_type_list->length(); ++i) {
         deopt_bundle->expression_stacks->append(expressions_basic_type_list->at(i));
     }
+}
+
+// M4.1: locate the DeoptBundle recorded for `statepoint_id`, or NULL.
+// Linear scan mirrors the existing pattern used by the parent->child walk in
+// generate_safepoint_and_describe_scope (line ~727); the array is bounded by
+// the number of IR call sites in the compiled method so a b-tree would be
+// premature optimisation.
+DeoptBundle* YuhuDebugInformationRecorder::lookup_deopt_bundle(uint64_t statepoint_id) {
+    int index = _deopt_bundles->find(&statepoint_id, [](void* token, DeoptBundle* entry) -> bool {
+        return *((uint64_t*)token) == entry->statepoint_id;
+    });
+    return (index == -1) ? NULL : _deopt_bundles->at(index);
+}
+
+// M4.1: EA runs after IR emission, so every participating call site already
+// has a DeoptBundle from register_deopt_bundle.  Sites without a bundle
+// (leaf_call, unwind_call) or with no scalarized fields reaching them are
+// silently skipped by the caller.  `fields` entries are copied into the
+// arena so EA may reuse its local GrowableArray across candidates.
+void YuhuDebugInformationRecorder::attach_mirror_fields(uint64_t statepoint_id, GrowableArray<MirrorFieldInfo*>* fields) {
+    if (fields == NULL || fields->length() == 0) {
+        return;
+    }
+    DeoptBundle* bundle = lookup_deopt_bundle(statepoint_id);
+    if (bundle == NULL) {
+        // Call site is not deopt-capable (leaf_call / unwind_call): EA did not
+        // attach a bundle to it, so nothing to record here.  The pre-check on
+        // bundle existence in EA already filters these out; this guard only
+        // fires if the two sites disagree, which would be a bug.
+        return;
+    }
+    if (bundle->mirror_fields == NULL) {
+        bundle->mirror_fields = new (_arena) GrowableArray<MirrorFieldInfo*>(_arena, 4, 0, (MirrorFieldInfo*)NULL);
+    }
+    for (int i = 0; i < fields->length(); ++i) {
+        MirrorFieldInfo* src = fields->at(i);
+        bundle->mirror_fields->append(new (_arena) MirrorFieldInfo(src->object_index, src->field_offset, src->basic_type));
+    }
+}
+
+// M4.2: append a klass mirror to the per-compile pool and return its index.
+// The frontend (do_new) embeds the returned index in the `!yuhu.new` MDNode
+// as a ConstantInt operand.  Because LLVM's Instruction::clone() copies the
+// full metadata list, any pass that clones the anchor (AlwaysInliner for
+// inlined-internal allocs, LoopUnroll, LoopRotate) carries the index
+// forward automatically.  RAUW-replaced anchors drop the metadata and EA
+// simply never sees them, which is the safe-fallback case.
+int YuhuDebugInformationRecorder::register_klass_mirror(jobject klass_mirror) {
+    _klass_pool->append(klass_mirror);
+    return _klass_pool->length() - 1;
+}
+
+// M4.2: decode a pool index back to its jobject mirror.  Returns NULL when
+// the index is out of range (defensive: EA skips ObjectValue build then).
+jobject YuhuDebugInformationRecorder::lookup_klass_mirror(int pool_idx) {
+    if (_klass_pool == NULL || pool_idx < 0 || pool_idx >= _klass_pool->length()) {
+        return NULL;
+    }
+    return _klass_pool->at(pool_idx);
+}
+
+// M4.2: stamp the anchor instruction with `!yuhu.astore_slot = i32 N`.
+// LLVM's Instruction::clone() copies the entire metadata list, so passes
+// that CLONE the anchor (AlwaysInliner for inlined-internal allocs, the
+// unroller, LoopRotate's block duplication) carry the slot index forward
+// automatically.  RAUW-replaced anchors drop the metadata; EA then simply
+// never sees them and skips the candidate, which is the safe-fallback.
+void YuhuDebugInformationRecorder::record_anchor_slot(void* anchor_value, int slot_index) {
+    if (anchor_value == NULL) return;
+    llvm::Instruction *inst = llvm::dyn_cast<llvm::Instruction>((llvm::Value*)anchor_value);
+    if (inst == NULL) return;
+    if (inst->getMetadata("yuhu.new") == NULL) return;
+    llvm::LLVMContext &ctx = inst->getContext();
+    llvm::SmallVector<llvm::Metadata *, 1> ops;
+    ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
+        llvm::Type::getInt32Ty(ctx), slot_index)));
+    inst->setMetadata("yuhu.astore_slot", llvm::MDNode::get(ctx, ops));
+}
+
+// M4.1: attach ScalarObjectInfo to the DeoptBundle at statepoint_id.
+void YuhuDebugInformationRecorder::attach_scalar_object(uint64_t statepoint_id, int object_index,
+                                                        jobject klass_mirror, int slot_index) {
+    DeoptBundle* bundle = lookup_deopt_bundle(statepoint_id);
+    if (bundle == NULL) return;
+    if (bundle->scalar_objects == NULL) {
+        bundle->scalar_objects = new (_arena) GrowableArray<ScalarObjectInfo*>(_arena, 2, 0, (ScalarObjectInfo*)NULL);
+    }
+    bundle->scalar_objects->append(new (_arena) ScalarObjectInfo(object_index, klass_mirror, slot_index));
 }
 
 void YuhuDebugInformationRecorder::register_global_var(uint64_t unique_id, GlobalVarType global_var_type, uint64_t target_value, jobject jobj) {
@@ -660,7 +749,75 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
             GrowableArray<uint32_t> processed_register_nums;
 
             StackMapEntry* stack_map_entry = holder.stack_map_entry;
-            for (int j = 0; j < stack_map_entry->locations->length(); ++j) {
+
+            // M4.1 partition: EA step 8 attached M mirror values as LLVM "deopt"
+            // operand bundle entries on every deopt-capable call site.  RS4GC
+            // M4.2 correction (verified against llvm/lib/CodeGen/StackMaps.cpp
+            // parseStatepointOpers at lines 416-483 in LLVM 20.1.5): for a
+            // STATEPOINT record the flat Location array is laid out as:
+            //   [0] CC   (call address; may be implicit or a Constant)
+            //   [1] Flags
+            //   [2] NumDeopts  (the count is stored in the entry's Offset, which
+            //                    is surfaced as StackMapLocation.constant when
+            //                    Kind==Constant)
+            //   [3 .. 3+TotalDeopt-1]  deopt operand bundle entries, i.e.
+            //                            [frame-state args 0..N_old-1][M mirrors]
+            //   [3+TotalDeopt ..]      gc base/derived pairs, then gc allocas.
+            //
+            // EA's appendDeoptBundle in yuhuEscapeAnalysis.cpp merges the pre-
+            // existing frame-state inputs with the M mirror values into one
+            // bundle, so the M mirror entries sit at the TAIL of the deopt
+            // section (positions [3+TotalDeopt-M, 3+TotalDeopt-1]).  They hold
+            // primitive field values (i32/i64 SSA), not oop references, so the
+            // OopMap set_oop loop must skip them or we over-claim non-oop
+            // registers/slots as GC roots.
+            //
+            // The bundle used here is the TOP-LEVEL one for this call site
+            // (i.e. the frame this pc_offset is charged to).  Ancestor bundles
+            // reached via frame_holder_chain_list are described later; EA only
+            // attaches mirror values to the site's own bundle.
+            DeoptBundle* this_bundle = lookup_deopt_bundle(call_site_entry->statepoint_id);
+            int mirror_count = (this_bundle != NULL && this_bundle->mirror_fields != NULL)
+                                   ? this_bundle->mirror_fields->length() : 0;
+
+            // Read TotalDeopt from the header entry (position 2).  Guard for
+            // the degenerate case where the record has fewer than 3 entries
+            // (a STACKMAP-only site with no statepoint header, which should
+            // not reach this code path but be defensive).
+            int total_deopt = 0;
+            if (stack_map_entry->locations != NULL && stack_map_entry->locations->length() >= 3) {
+                StackMapLocation* hdr = stack_map_entry->locations->at(2);
+                // Kind 4 == Constant in StackMapParser::LocationKind.
+                if (hdr != NULL && hdr->kind ==
+                        static_cast<uint8_t>(StackMapParser::LocationKind::Constant)) {
+                    total_deopt = (int)hdr->constant;
+                }
+            }
+            int deopt_section_start = 3;
+            int gc_live_start = deopt_section_start + total_deopt;
+            int mirror_start = gc_live_start - mirror_count;
+
+            // m41e2 / m42 verifier: total Locations must cover the whole deopt
+            // section AND the mirror slice must fit inside it.  A mismatch here
+            // means either (a) EA attached values that SROA / dead-call
+            // elimination dropped without removing them from the side table,
+            // (b) a statepoint-id collision caused attach on two sites but only
+            // one registration, or (c) the header parse is off.  All three must
+            // fail loudly so the stackmap partition remains trustworthy.
+            if (mirror_count > 0) {
+                assert(stack_map_entry->locations != NULL
+                           && total_deopt >= mirror_count
+                           && stack_map_entry->locations->length() >= gc_live_start,
+                       "M4.2: stackmap deopt section shorter than mirror field count");
+                if (YuhuTraceOffset && YuhuStackMapFile != NULL) {
+                    YUHU_STACK_MAP_LOG("[StackMap] statepoint=%llu locations=%d total_deopt=%d mirror_count=%d mirror_start=%d gc_live_start=%d",
+                                       (unsigned long long)call_site_entry->statepoint_id,
+                                       stack_map_entry->locations ? stack_map_entry->locations->length() : 0,
+                                       total_deopt, mirror_count, mirror_start, gc_live_start);
+                }
+            }
+
+            for (int j = gc_live_start; j < stack_map_entry->locations->length(); ++j) {
                 uint8_t kind = stack_map_entry->locations->at(j)->kind;
                 if (kind == static_cast<uint8_t>(StackMapParser::LocationKind::Direct)) {
                     uint32_t reg_num = stack_map_entry->locations->at(j)->reg_num;
@@ -774,6 +931,19 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                         switch (basic_type) {
                             case T_OBJECT:
                             case T_ARRAY:
+                                // M4.1: skip GC-root claim for scalar-replaced object
+                                // slots — the frame slot is nullified by EA step 6, so
+                                // claiming it would present a null/narrow-klass-zero to GC.
+                                if (bundle->scalar_objects != NULL) {
+                                    bool is_scalar = false;
+                                    for (int si = 0; si < bundle->scalar_objects->length(); ++si) {
+                                        if (bundle->scalar_objects->at(si)->slot_index == j) {
+                                            is_scalar = true;
+                                            break;
+                                        }
+                                    }
+                                    if (is_scalar) break;
+                                }
                                 oopmap->set_oop(YuhuStack::slot2reg(local_offset_in_bytes >> LogBytesPerWord));
                                 break;
                             default:
@@ -817,6 +987,91 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
 
             // call sites need an oopmap even there is no live oop
             real_recorder->add_safepoint(pc_offset, oopmap);
+
+            // M4.2: build ObjectValue per scalar-replaced candidate and
+            // serialize the object pool.  The pool is keyed by object_index
+            // (matching C2's use of SafePointScalarObjectNode::_idx).  Field
+            // Locations come from the LAST M entries of the STATEPOINT record's
+            // deopt section (positions [mirror_start, mirror_start + M - 1]);
+            // see the M4.2 partition comment above for the LLVM source basis.
+            // T_LONG/T_DOUBLE fields consume 2 field_values slots per the LP64
+            // convention (ConstantIntValue(0) padding + Location).
+            GrowableArray<ScopeValue*>* objs = NULL;
+            // Per-slot map for the describe_scope locals loop to consume.
+            GrowableArray<int> scalar_slot_indices;
+            GrowableArray<ScopeValue*> scalar_slot_values;
+
+            DeoptBundle* top_bundle = frame_holder_chain_list.at(
+                frame_holder_chain_list.length() - 1)->deopt_bundle;
+            if (top_bundle->scalar_objects != NULL && top_bundle->scalar_objects->length() > 0
+                && top_bundle->mirror_fields != NULL) {
+                objs = new GrowableArray<ScopeValue*>();
+                for (int si = 0; si < top_bundle->scalar_objects->length(); ++si) {
+                    ScalarObjectInfo* so = top_bundle->scalar_objects->at(si);
+                    if (so->klass_mirror == NULL) continue;
+                    ObjectValue* ov = new ObjectValue(so->object_index,
+                        new ConstantOopWriteValue(so->klass_mirror));
+                    // Walk mirror_fields in bundle-attach order, selecting this
+                    // candidate's fields.  `fi` indexes the bundle's M-element
+                    // mirror tail; the corresponding stackmap Location is at
+                    // `mirror_start + fi` inside the deopt section.
+                    for (int fi = 0; fi < top_bundle->mirror_fields->length(); ++fi) {
+                        MirrorFieldInfo* mf = top_bundle->mirror_fields->at(fi);
+                        if (mf->object_index != so->object_index) continue;
+                        int loc_idx = mirror_start + fi;
+                        if (loc_idx < 0 || loc_idx >= stack_map_entry->locations->length()) break;
+                        StackMapLocation* sml = stack_map_entry->locations->at(loc_idx);
+                        uint8_t bt = mf->basic_type;
+                        // Determine Location::Type for this field.
+                        Location::Type loc_type = Location::normal;
+                        if (bt == T_LONG) loc_type = Location::lng;
+                        else if (bt == T_DOUBLE) loc_type = Location::dbl;
+                        else if (bt == T_OBJECT || bt == T_ARRAY) loc_type = Location::oop;
+                        // Build a Location from the StackMapLocation.
+                        // StackMapParser::LocationKind: Register=1, Direct=2, Indirect=3, Constant=4, ConstantIndex=5.
+                        if (sml->kind == 1) {
+                            // Register
+                            if (bt == T_LONG || bt == T_DOUBLE) {
+                                ov->field_values()->append(new ConstantIntValue(0));
+                            }
+                            VMReg reg = VMRegImpl::as_VMReg(sml->reg_num << 1);
+                            ov->field_values()->append(new LocationValue(Location::new_reg_loc(loc_type, reg)));
+                        } else if (sml->kind == 2 || sml->kind == 3) {
+                            // Direct or Indirect — value at [sp + offset]
+                            if (bt == T_LONG || bt == T_DOUBLE) {
+                                ov->field_values()->append(new ConstantIntValue(0));
+                            }
+                            ov->field_values()->append(new LocationValue(Location::new_stk_loc(loc_type, sml->offset)));
+                        } else if (sml->kind == 4 || sml->kind == 5) {
+                            // Constant or ConstantIndex — value stored in sml->constant
+                            if (bt == T_LONG) {
+                                ov->field_values()->append(new ConstantIntValue(0));
+                                ov->field_values()->append(new ConstantLongValue((jlong)sml->constant));
+                            } else if (bt == T_DOUBLE) {
+                                ov->field_values()->append(new ConstantIntValue(0));
+                                double dval;
+                                int64_t ival = (int64_t)sml->constant;
+                                memcpy(&dval, &ival, sizeof(double));
+                                ov->field_values()->append(new ConstantDoubleValue(dval));
+                            } else {
+                                ov->field_values()->append(new ConstantIntValue((jint)sml->constant));
+                            }
+                        } else {
+                            // Unknown kind — padding placeholder to maintain field count.
+                            Location invalid_location;
+                            ov->field_values()->append(new LocationValue(invalid_location));
+                        }
+                    }
+                    objs->append(ov);
+                    // Build slot→ObjectValue map for the locals array below.
+                    if (so->slot_index >= 0) {
+                        scalar_slot_indices.append(so->slot_index);
+                        scalar_slot_values.append(ov);
+                    }
+                }
+                real_recorder->dump_object_pool(objs);
+            }
+
             // Iterate from parent to child to describe scope
             for (int m = frame_holder_chain_list.length() - 1; m >= 0; --m) {
                 DeoptBundle* bundle = frame_holder_chain_list.at(m)->deopt_bundle;
@@ -843,7 +1098,17 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                         switch (basic_type) {
                             case T_OBJECT:
                             case T_ARRAY: {
-                                ScopeValue *scopeValue = new LocationValue(Location::new_stk_loc(Location::oop, local_offset_in_bytes));
+                                // M4.1: check if this slot holds a scalar-replaced object.
+                                ScopeValue* scopeValue = NULL;
+                                for (int ssi = 0; ssi < scalar_slot_indices.length(); ++ssi) {
+                                    if (scalar_slot_indices.at(ssi) == j) {
+                                        scopeValue = scalar_slot_values.at(ssi);
+                                        break;
+                                    }
+                                }
+                                if (scopeValue == NULL) {
+                                    scopeValue = new LocationValue(Location::new_stk_loc(Location::oop, local_offset_in_bytes));
+                                }
                                 locals->append(scopeValue);
                             }
                                 break;

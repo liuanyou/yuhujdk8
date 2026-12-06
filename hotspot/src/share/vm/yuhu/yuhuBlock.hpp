@@ -35,6 +35,7 @@
 #include "yuhu/yuhuInvariants.hpp"
 #include "yuhu/yuhuState.hpp"
 #include "yuhu/yuhuValue.hpp"
+#include "yuhu/yuhuDebugInformationRecorder.hpp"
 #include "utilities/debug.hpp"
 
 class YuhuState;
@@ -101,6 +102,16 @@ class YuhuBlock : public YuhuTargetInvariants {
     current_state()->set_local(index, value);
     if (value->is_two_word())
       current_state()->set_local(index + 1, NULL);
+    // M4.2: stamp the anchor's astore slot via instruction metadata so the
+    // value survives LLVM cloning (AlwaysInliner / LoopUnroll / LoopRotate).
+    // record_anchor_slot internally checks for the `!yuhu.new` tag and is a
+    // no-op for non-anchor YuhuValues.
+    if (YuhuScalarReplacement && value->is_jobject()) {
+      llvm::Value* lv = value->jobject_value();
+      if (lv != NULL) {
+        YuhuDebugInformationRecorder::get()->record_anchor_slot((void*)lv, index);
+      }
+    }
   }
 
   // Expression stack (raw)

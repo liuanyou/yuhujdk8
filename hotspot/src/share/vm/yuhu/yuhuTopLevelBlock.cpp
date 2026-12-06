@@ -2896,11 +2896,22 @@ void YuhuTopLevelBlock::do_new() {
   // YuhuEscapeAnalysis-off compile produces byte-identical IR.
   if (YuhuEscapeAnalysis) {
     size_t alloc_size = klass->size_helper() << LogHeapWordSize;
+    // M4.2: klass mirror pool index encoded as the second operand of the
+    // `!yuhu.new` MDNode.  Pool entries are owned by the per-compile
+    // YuhuDebugInformationRecorder.  When YuhuScalarReplacement is OFF the
+    // index is -1; EA sees the -1 and skips ObjectValue construction.
     // llvm::-qualified: HotSpot declares its own global ::Metadata (codeBlob.hpp)
     // and ::Type (opto/phaseX.hpp).
-    SmallVector<llvm::Metadata *, 1> size_ops;
+    int pool_idx = -1;
+    if (YuhuScalarReplacement) {
+      jobject mirror = klass->java_mirror()->constant_encoding();
+      pool_idx = YuhuDebugInformationRecorder::get()->register_klass_mirror(mirror);
+    }
+    SmallVector<llvm::Metadata *, 2> size_ops;
     size_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
       llvm::Type::getInt64Ty(builder()->getContext()), alloc_size)));
+    size_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
+      llvm::Type::getInt32Ty(builder()->getContext()), pool_idx)));
     // setMetadata(StringRef, ...) is public on llvm::Instruction, protected on
     // llvm::Value; the anchor (fast/slow phi or the new_instance result) is
     // always an instruction.

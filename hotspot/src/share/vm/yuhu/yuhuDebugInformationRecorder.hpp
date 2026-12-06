@@ -12,6 +12,7 @@
 
 namespace llvm {
     class Module;
+    class Value;
 }
 
 enum class CallSiteType : uint8_t {
@@ -68,12 +69,48 @@ public:
     GrowableArray<StackMapLocation*>* locations;
 };
 
+// One mirrored Java field of a scalar-replaced object, recorded by the escape-
+// analysis pass at M4.1.  EA attaches the field's live value as a "deopt"
+// operand-bundle entry on every deopt-capable call site; the entries for a
+// single statepoint appear in the stackmap, in bundle order, ahead of the
+// RS4GC-generated gc-live locations (verified offline: RS4GC preserves the
+// authored "deopt" bundle and appends "gc-live" after it).  The recorder uses
+// this list both to partition the flat stackmap location array and to build the
+// ObjectValue that vframeArray::fill_in feeds to FieldReassigner on deopt.
+class MirrorFieldInfo : public ResourceObj {
+public:
+    int object_index;   // index into the per-compile scalar-replaced object list
+    int field_offset;   // byte offset of the field inside the object (>= header size)
+    uint8_t basic_type; // JVM BasicType of the field value
+
+    MirrorFieldInfo(int obj_idx, int off, uint8_t bt)
+        : object_index(obj_idx), field_offset(off), basic_type(bt) {}
+};
+
+// M4.1: per-candidate metadata needed to construct ObjectValue in describe_scope.
+// The klass_mirror is the java mirror jobject for ObjectValue._klass;
+// slot_index is the JVM local variable slot that held the object reference.
+class ScalarObjectInfo : public ResourceObj {
+public:
+    int object_index;      // matches MirrorFieldInfo::object_index
+    jobject klass_mirror;  // java mirror (for ConstantOopWriteValue)
+    int slot_index;        // JVM local slot index; -1 = unresolved
+
+    ScalarObjectInfo(int idx, jobject mirror, int slot)
+        : object_index(idx), klass_mirror(mirror), slot_index(slot) {}
+};
+
 class DeoptBundle : public ResourceObj {
 public:
     uint64_t statepoint_id;
     GrowableArray<uint8_t>* locals; // list of locals with basic type only...from 0 to max_locals-1
     GrowableArray<uint8_t>* expression_stacks; // list of expression stacks with basic type only...from 0 to stack_depth-1
     int num_monitors;
+    // M4.1: ordered list of scalar-replaced field values carried in this site's
+    // LLVM "deopt" operand bundle.  NULL/empty when nothing was scalarized here.
+    GrowableArray<MirrorFieldInfo*>* mirror_fields = NULL;
+    // M4.1: per-candidate metadata (klass, slot) for ObjectValue construction.
+    GrowableArray<ScalarObjectInfo*>* scalar_objects = NULL;
 };
 
 class GlobalVarEntry : public ResourceObj {
@@ -197,6 +234,16 @@ private:
 
   // frame layout information
   GrowableArray<FrameLayoutEntry*>* _frame_layout_entries;
+
+  // M4.1/M4.2: per-compile klass mirror pool.  The frontend (do_new) appends
+  // a ciInstanceKlass java mirror jobject and receives a small integer index
+  // that is encoded as the second operand of the `!yuhu.new` metadata node.
+  // Because LLVM's Instruction::clone() copies the metadata list verbatim,
+  // passes that CLONE an anchor (AlwaysInliner for inlined-internal allocs,
+  // LoopUnroll, LoopRotate) carry the index forward automatically -- no
+  // Value*-keyed registry to invalidate.  RAUW-replaced anchors lose their
+  // metadata and are simply not seen by EA, which is the safe-fallback case.
+  GrowableArray<jobject>* _klass_pool;
 
   int _total_frame_size_in_bytes = -1; // extracted from machine code's prologue
   int _num_of_prologue_registers = -1; // extracted from machine code's prologue
@@ -431,6 +478,42 @@ public:
   void register_stack_map_location_data(uint64_t statepoint_id, uint32_t instruction_offset, uint8_t location_kind, uint32_t location_reg_num, int32_t location_offset, uint64_t constant = 0);
 
   void register_deopt_bundle(uint64_t statepoint_id, GrowableArray<uint8_t>* locals_basic_type_list, GrowableArray<uint8_t>* expressions_basic_type_list, int num_monitors);
+
+  // M4.1: append scalar-replaced field descriptors to the DeoptBundle already
+  // recorded for `statepoint_id` by register_deopt_bundle.  Called from the
+  // escape-analysis FunctionPass (which runs after IR emission and before
+  // RS4GC) for each candidate whose mirror-field loads got attached as LLVM
+  // "deopt" operand-bundle entries on the call site.  No-op if the site has
+  // no DeoptBundle (leaf_call / unwind_call sites carry no bundle) or if the
+  // fields list is empty.  `fields` entries are copied into the arena so the
+  // caller may reuse its local GrowableArray across candidates.
+  void attach_mirror_fields(uint64_t statepoint_id, GrowableArray<MirrorFieldInfo*>* fields);
+
+  // M4.1: return the DeoptBundle for `statepoint_id`, or NULL if none was
+  // recorded.  Used by EA to test whether a call site participates in deopt
+  // reconstruction (leaf_call and unwind_call sites have no bundle) and to
+  // read the current mirror_fields tail when a second candidate shares the
+  // same call site.
+  DeoptBundle* lookup_deopt_bundle(uint64_t statepoint_id);
+
+  // M4.2: Append a klass mirror to the per-compile pool and return its index.
+  // The frontend embeds this index as the second operand of `!yuhu.new`.
+  int register_klass_mirror(jobject klass_mirror);
+
+  // M4.2: decode a pool index back to its jobject mirror.  Returns NULL when
+  // `pool_idx` is out of range (defensive: EA skips ObjectValue build then).
+  jobject lookup_klass_mirror(int pool_idx);
+  
+  // M4.2: stamp the anchor instruction's `!yuhu.astore_slot` metadata so that
+  // LLVM's Instruction::clone() carries it across AlwaysInliner / LoopUnroll
+  // / LoopRotate.  No-op if `anchor_value` is not an llvm::Instruction or
+  // lacks the `!yuhu.new` tag (i.e. not a scalar-replacement candidate).
+  void record_anchor_slot(void* anchor_value, int slot_index);
+
+  // M4.1: Attach a ScalarObjectInfo (candidate klass + slot) to the DeoptBundle
+  // at `statepoint_id`.  Called from EA step 8 after attach_mirror_fields.
+  void attach_scalar_object(uint64_t statepoint_id, int object_index,
+                            jobject klass_mirror, int slot_index);
 
   void register_global_var(uint64_t unique_id, GlobalVarType global_var_type, uint64_t target_value, jobject jobj = NULL);
 
