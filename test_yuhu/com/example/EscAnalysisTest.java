@@ -605,6 +605,203 @@ public class EscAnalysisTest {
         return acc + hv;
     }
 
+    // -----------------------------------------------------------------
+    // M4.2 expression-stack probe (scenario 11 candidate): allocate +
+    // consume entirely through the operand stack, never via an `astore`.
+    // If Yuhu's Java-level inliner accepts StackOnlyHolder::loopRead, the
+    // anchor stays live at a loop's safepoint poll / a nested call,
+    // yet is NEVER written through a bytecode `astore`.  Because
+    // YuhuInlineBlock's entry_state()->set_local() bypasses
+    // YuhuBlock::set_local, record_anchor_slot() does not stamp
+    // !yuhu.astore_slot on the anchor; EA step 8 therefore skips
+    // attach_scalar_object.  Under +DeoptimizeALot the interpreter-frame
+    // receiver slot is nullified by EA step 6 while ObjectValue
+    // reconstruction is empty, so re-executing the inlined body should
+    // throw NullPointerException at the first getfield.
+    // -----------------------------------------------------------------
+    static class StackOnlyHolder {
+        int v;
+        long w;
+        StackOnlyHolder(int a, long b) { v = a; w = b; }
+        long loopRead(int N) {
+            long acc = 0;
+            int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+            int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+            for (int i = 0; i < N; i++) {
+                acc += (long)(v ^ i) + w;
+
+                if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+                if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+                if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+                if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+                if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+                if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+                if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+                if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+                acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+            }
+            return acc + v + w;
+        }
+        // Compact companion used by the default-flags variant of the
+        // reproducer: ~26 bytes, small enough to slip under the shipped
+        // YuhuMaxInlineSize=32 gate for a Path B inline (needs_path_b is set
+        // by the `invokestatic bar` opcode).  The receiver stays live across
+        // the bar() statepoint (loaded again for `+ w` afterwards) so a
+        // scalar-replaced StackOnlyHolder is exactly the M4.2 gap: no
+        // !yuhu.astore_slot, so no ObjectValue entry, and the interpreter
+        // frame sees a nullified receiver.
+        long compute(int x) { return bar(x) + v + w; }
+    }
+
+    // Deliberately oversized (>=32 bytes) so Yuhu's may_be_inlinable rejects
+    // it as a Path B inlinee; every caller must therefore keep this as a
+    // real call instruction, giving us the statepoint we need inside
+    // StackOnlyHolder::compute().
+    static long bar(int x) {
+        long y = x;
+        for (int i = 0; i < 5; i++) { y = y * 31 + i; }
+        return y ^ (y >>> 17);
+    }
+
+    static long stackOnlyExprStack(int N) {
+        // No local variable: the freshly constructed holder flows directly
+        // into invokevirtual loopRead.  Once <init> AND loopRead are
+        // Java-inlined, the receiver is only ever a YuhuState local (set
+        // via entry_state()->set_local), which bypasses the M4.2
+        // record_anchor_slot stamping path.
+        //
+        // Extra padding work below grows this wrapper above the tier-6
+        // compilation threshold (see scenario 10's other fixture methods,
+        // all ~300 bytes) so Yuhu actually runs EA on it.  Without this
+        // padding, the whole expression-stack pattern sits in a 22-byte
+        // wrapper that HotSpot leaves at tier 4, EA never classifies
+        // the alloc, and the bug is unreachable in the test harness.
+        long pad = 0;
+        int p0 = 0, p1 = 1, p2 = 2, p3 = 3;
+        int p4 = 4, p5 = 5, p6 = 6, p7 = 7;
+        for (int i = 0; i < N; i++) {
+            if ((p0 & 1)  != 0) p0 += i; else p0 ^= 0x5a;
+            if ((p1 & 2)  == 0) p1 += i; else p1 ^= 0x33;
+            if ((p2 & 4)  != 0) p2 += i; else p2 ^= 0x77;
+            if ((p3 & 1)  == 0) p3 += i; else p3 ^= 0x1f;
+            if ((p4 & 8)  != 0) p4 += i; else p4 ^= 0x2b;
+            if ((p5 & 16) == 0) p5 += i; else p5 ^= 0x4d;
+            if ((p6 & 32) != 0) p6 += i; else p6 ^= 0x6e;
+            if ((p7 & 64) == 0) p7 += i; else p7 ^= 0x9a;
+            pad += p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;
+        }
+        return pad + p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7
+               + (new StackOnlyHolder(N ^ HBASE, N + 17L)).loopRead(N)
+               + (new StackOnlyHolder(N ^ HBASE, N + 17L)).compute(N);
+    }
+
+    static long stackOnlyExprStackOracle(int N) {
+        long pad = 0;
+        int p0 = 0, p1 = 1, p2 = 2, p3 = 3;
+        int p4 = 4, p5 = 5, p6 = 6, p7 = 7;
+        for (int i = 0; i < N; i++) {
+            if ((p0 & 1)  != 0) p0 += i; else p0 ^= 0x5a;
+            if ((p1 & 2)  == 0) p1 += i; else p1 ^= 0x33;
+            if ((p2 & 4)  != 0) p2 += i; else p2 ^= 0x77;
+            if ((p3 & 1)  == 0) p3 += i; else p3 ^= 0x1f;
+            if ((p4 & 8)  != 0) p4 += i; else p4 ^= 0x2b;
+            if ((p5 & 16) == 0) p5 += i; else p5 ^= 0x4d;
+            if ((p6 & 32) != 0) p6 += i; else p6 ^= 0x6e;
+            if ((p7 & 64) == 0) p7 += i; else p7 ^= 0x9a;
+            pad += p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;
+        }
+        int hv = N ^ HBASE;
+        long hw = N + 17L;
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (long)(hv ^ i) + hw;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return pad + p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7
+               + acc + hv + hw
+               + bar(N) + hv + hw;
+    }
+
+    // -----------------------------------------------------------------
+    // M4.3 classifier-guard fixture.
+    //
+    // javac evaluates the RECEIVER expression before the argument
+    // expressions, so `new StackOnlyHolder(...)` is pushed, then bar() runs
+    // with the holder sitting live on the operand stack.  The holder is not
+    // one of bar()'s arguments (so the classifier's SawCallArg rule does not
+    // fire for bar) and it is never written by a bytecode `astore`.  Its only
+    // home is the inlinee entry_state local of the Path B inlined compute(),
+    // i.e. `!yuhu.astack_slot` -- stamped at the invoke, AFTER the bar()
+    // spill store already in the IR.
+    //
+    // This is precisely the shape the M4.3 guard in classifyAllocation
+    // protects: "anchor spilled into a frame slot with no recorded home".
+    // Here a home does exist, so the allocation must stay NoEscape and be
+    // scalar-replaced; if the astack stamp is ever lost, the guard downgrades
+    // it to ArgEscape (allocation preserved, one optimization lost) instead of
+    // letting step 8 silently skip attach_scalar_object.
+    // -----------------------------------------------------------------
+    static long exprStackAcrossCall(int N) {
+        long pad = 0;
+        int p0 = 0, p1 = 1, p2 = 2, p3 = 3;
+        for (int i = 0; i < N; i++) {
+            if ((p0 & 1) != 0) p0 += i; else p0 ^= 0x5a;
+            if ((p1 & 2) == 0) p1 += i; else p1 ^= 0x33;
+            if ((p2 & 4) != 0) p2 += i; else p2 ^= 0x77;
+            if ((p3 & 8) == 0) p3 += i; else p3 ^= 0x1f;
+            pad += p0 + p1 + p2 + p3;
+        }
+        return pad + p0 + p1 + p2 + p3
+               + (new StackOnlyHolder(N ^ HBASE, N + 17L)).compute((int) bar(N));
+    }
+
+    static long exprStackAcrossCallOracle(int N) {
+        long pad = 0;
+        int p0 = 0, p1 = 1, p2 = 2, p3 = 3;
+        for (int i = 0; i < N; i++) {
+            if ((p0 & 1) != 0) p0 += i; else p0 ^= 0x5a;
+            if ((p1 & 2) == 0) p1 += i; else p1 ^= 0x33;
+            if ((p2 & 4) != 0) p2 += i; else p2 ^= 0x77;
+            if ((p3 & 8) == 0) p3 += i; else p3 ^= 0x1f;
+            pad += p0 + p1 + p2 + p3;
+        }
+        int hv = N ^ HBASE;
+        long hw = N + 17L;
+        return pad + p0 + p1 + p2 + p3 + bar((int) bar(N)) + hv + hw;
+    }
+
+    // -------------------------------------------------------------------
+    // exprStackAcrossCall is NOT exercised by the default main() yet.  It
+    // reproduces a separate, pre-existing recorder defect:
+    //
+    //   assert(... total_deopt >= mirror_count ...) failed: M4.2: stackmap
+    //   deopt section shorter than mirror field count
+    //   (yuhuDebugInformationRecorder.cpp:832)
+    //
+    // Evidence (RS4GC dump of exprStackAcrossCall_t*_63): 14 gc.statepoint
+    // calls carry only 9 distinct statepoint ids -- id 10465 (the bci-22
+    // safepoint poll helper) appears on 5 separate instructions.  EA step 8
+    // attaches field mirrors per INSTRUCTION but YuhuDebugInformationRecorder::
+    // attach_mirror_fields APPENDS into a side table keyed by statepoint id, so
+    // that bundle's mirror_fields reaches 5*M while each emitted stackmap record
+    // still carries only M mirror slots.  Independent of the M4.3 classifier
+    // guard: the allocation classifies NoEscape with a valid InlineeArg home.
+    //
+    // Reproduce with:  -Dyuhu.exprAcrossCall=true
+    // -------------------------------------------------------------------
     static long check(String tag, long got, long want) {
         if (got != want) {
             System.out.println("FAIL: " + tag + ": got " + got + " want " + want);
@@ -634,6 +831,8 @@ public class EscAnalysisTest {
                   viaPublishingCtorOracle(warmN));
             check("warm-pass",      viaPassingCtor(warmN),
                   viaPassingCtorOracle(warmN));
+            check("warm-stackOnly", stackOnlyExprStack(warmN),
+                  stackOnlyExprStackOracle(warmN));
         }
 
         final int bigN = 100_000;
@@ -652,8 +851,16 @@ public class EscAnalysisTest {
                   localViaHelperCtorOracle(bigN));
             check("big-publish",   viaPublishingCtor(bigN),
                   viaPublishingCtorOracle(bigN));
-            check("big-pass",      viaPassingCtor(bigN),
+            check("big-pass",       viaPassingCtor(bigN),
                   viaPassingCtorOracle(bigN));
+            check("big-stackOnly",  stackOnlyExprStack(bigN),
+                  stackOnlyExprStackOracle(bigN));
+            // Dormant pending the mirror-attach / duplicate-statepoint-id fix
+            // documented above the check() method.
+            if (System.getProperty("yuhu.exprAcrossCall") != null) {
+                check("big-acrossCall", exprStackAcrossCall(bigN),
+                      exprStackAcrossCallOracle(bigN));
+            }
         }
 
         // The escaping() fixture must actually publish through the sink.

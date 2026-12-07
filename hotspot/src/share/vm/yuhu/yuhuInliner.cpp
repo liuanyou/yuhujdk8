@@ -54,6 +54,23 @@ class YuhuInlineBlock : public YuhuBlock {
       if (i < target->arg_size())
         value = outer_state()->pop();
       entry_state()->set_local(i, value);
+      // M4.2 (scenario 11): the inlinee's arg/receiver slot bypasses
+      // YuhuBlock::set_local, so no !yuhu.astore_slot stamp fires.  Without a
+      // parallel stamp here, EA step 8 sees slot_index=-1 for the anchor and
+      // skips attach_scalar_object; after deopt the interpreter frame has
+      // local[i] = null and any field access traps with NPE.  Stamp a
+      // separate !yuhu.astack_slot so an outer bytecode astore can coexist
+      // (EA prefers astore_slot in that case).  Only anchors carrying
+      // !yuhu.new are affected; record_anchor_stack_slot is a no-op otherwise.
+      // Gate on YuhuEscapeAnalysis (the tag that makes a value an anchor), not
+      // on YuhuScalarReplacement, so the classifier sees the same IR shape in
+      // analysis-only mode as in scalarizing mode.
+      if (YuhuEscapeAnalysis && value != NULL && value->is_jobject()) {
+        llvm::Value* lv = value->jobject_value();
+        if (lv != NULL) {
+          YuhuDebugInformationRecorder::get()->record_anchor_stack_slot((void*)lv, i);
+        }
+      }
     }
   }
 

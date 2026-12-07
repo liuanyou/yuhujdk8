@@ -106,7 +106,14 @@ class YuhuBlock : public YuhuTargetInvariants {
     // value survives LLVM cloning (AlwaysInliner / LoopUnroll / LoopRotate).
     // record_anchor_slot internally checks for the `!yuhu.new` tag and is a
     // no-op for non-anchor YuhuValues.
-    if (YuhuScalarReplacement && value->is_jobject()) {
+    //
+    // Gated on YuhuEscapeAnalysis, NOT YuhuScalarReplacement: the `!yuhu.new`
+    // anchor tag itself is emitted whenever YuhuEscapeAnalysis is on, and the
+    // classifier reads this stamp to decide whether a spilled anchor is
+    // reconstructable at deopt.  Keying it on the transform flag would hide the
+    // stamp in analysis-only mode (YuhuEscapeAnalysis on, YuhuScalarReplacement
+    // off) and make that verdict depend on a flag that must not affect it.
+    if (YuhuEscapeAnalysis && value->is_jobject()) {
       llvm::Value* lv = value->jobject_value();
       if (lv != NULL) {
         YuhuDebugInformationRecorder::get()->record_anchor_slot((void*)lv, index);

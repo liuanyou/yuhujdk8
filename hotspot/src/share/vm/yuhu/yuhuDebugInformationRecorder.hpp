@@ -90,14 +90,35 @@ public:
 // M4.1: per-candidate metadata needed to construct ObjectValue in describe_scope.
 // The klass_mirror is the java mirror jobject for ObjectValue._klass;
 // slot_index is the JVM local variable slot that held the object reference.
+//
+// M4.2 (scenario 11): slot_kind distinguishes HOW the anchor was bound to a
+// slot.  Local = a bytecode `astore` fired YuhuBlock::set_local and stamped
+// !yuhu.astore_slot.  InlineeArg = the anchor is an argument (or receiver) of
+// a Path-A/Path-B inlined callee and was bound through YuhuInlineBlock's
+// entry_state()->set_local, which bypasses YuhuBlock::set_local, so we stamp
+// !yuhu.astack_slot instead; slot_index is the inlinee's local index.  The
+// recorder still uses the bundle's per-scope locals band (an inlinee's args
+// live in its own locals array in the interpreter frame), but the slot_kind
+// tells us the semantic origin so a future refactor can differentiate an
+// inlinee-arg spill from a bytecode-astore spill when both coexist on the
+// same anchor (EA prefers !yuhu.astore_slot in that case).  Stack is
+// reserved for the still-unimplemented true expression-stack slot kind.
+enum ScalarSlotKind : uint8_t {
+    ScalarSlotKind_Local       = 0,
+    ScalarSlotKind_InlineeArg  = 1,
+    ScalarSlotKind_Stack       = 2,
+};
+
 class ScalarObjectInfo : public ResourceObj {
 public:
     int object_index;      // matches MirrorFieldInfo::object_index
     jobject klass_mirror;  // java mirror (for ConstantOopWriteValue)
     int slot_index;        // JVM local slot index; -1 = unresolved
+    uint8_t slot_kind;     // ScalarSlotKind value: how the slot was bound
 
-    ScalarObjectInfo(int idx, jobject mirror, int slot)
-        : object_index(idx), klass_mirror(mirror), slot_index(slot) {}
+    ScalarObjectInfo(int idx, jobject mirror, int slot, uint8_t kind)
+        : object_index(idx), klass_mirror(mirror), slot_index(slot),
+          slot_kind(kind) {}
 };
 
 class DeoptBundle : public ResourceObj {
@@ -510,10 +531,22 @@ public:
   // lacks the `!yuhu.new` tag (i.e. not a scalar-replacement candidate).
   void record_anchor_slot(void* anchor_value, int slot_index);
 
+  // M4.2 (scenario 11): stamp `!yuhu.astack_slot` on an anchor that reaches
+  // an inlinee's entry_state()->set_local without a bytecode `astore`.  This
+  // is the receiver / argument of a Path-A (YuhuInlineBlock) or Path-B
+  // (alwaysinline llvm::Function) inlinee.  Kept as a SEPARATE metadata tag
+  // from !yuhu.astore_slot so an anchor that is also `astore`'d in the outer
+  // method retains both, and EA can prefer the outer-store kind.  Same LLVM
+  // clone-preservation properties as record_anchor_slot.
+  void record_anchor_stack_slot(void* anchor_value, int slot_index);
+
   // M4.1: Attach a ScalarObjectInfo (candidate klass + slot) to the DeoptBundle
   // at `statepoint_id`.  Called from EA step 8 after attach_mirror_fields.
+  // `slot_kind` records whether the binding came from a bytecode `astore`
+  // (ScalarSlotKind_Local) or an inlinee entry_state set (InlineeArg).
   void attach_scalar_object(uint64_t statepoint_id, int object_index,
-                            jobject klass_mirror, int slot_index);
+                            jobject klass_mirror, int slot_index,
+                            uint8_t slot_kind);
 
   void register_global_var(uint64_t unique_id, GlobalVarType global_var_type, uint64_t target_value, jobject jobj = NULL);
 

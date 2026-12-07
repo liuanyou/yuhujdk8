@@ -59,6 +59,15 @@
 #        a reference field); oracle equality proves semantics preserved.
 #        Control (-YuhuScalarReplacement): IR still contains the fast_object
 #        heap-allocation phi (no scalarization).
+#  10..11. M4.2 expression-stack anchors: `stackOnlyExprStack` keeps a
+#        StackOnlyHolder on the operand stack (never astore'd) whose binding
+#        arrives through a Path-B inlinee `entry_state()->set_local`, so step 8
+#        must claim it via !yuhu.astack_slot / kind=InlineeArg.
+#  (M4.3) the classifier refuses NoEscape for an anchor that was spilled into a
+#        frame slot without a recorded home -- asserted by the tripwire at the
+#        end of this script, which fails if that reason ever fires on the
+#        supported corpus (the guard is an invariant, not a silent loss of a
+#        scalarization opportunity).
 #
 # All Yuhu scenarios run with -XX:+YuhuLLVMInlining so the classifier is
 # exercised on the post-AlwaysInliner IR shape (Path B callees merged into
@@ -145,7 +154,8 @@ ir_glob_for() {
 ir_clean() {
     local m f
     for m in localPrim escaping synchronizedHolder localViaCtor viaRefCtor viaFinalCtor \
-             localViaHelperCtor viaPublishingCtor viaPassingCtor; do
+             localViaHelperCtor viaPublishingCtor viaPassingCtor stackOnlyExprStack \
+             exprStackAcrossCall; do
         while IFS= read -r f; do rm -f "$f"; done < <(ir_glob_for "$m")
     done
 }
@@ -156,7 +166,8 @@ ir_collect() {
     mkdir -p "$dir"
     i=0
     for m in localPrim escaping synchronizedHolder localViaCtor viaRefCtor viaFinalCtor \
-             localViaHelperCtor viaPublishingCtor viaPassingCtor; do
+             localViaHelperCtor viaPublishingCtor viaPassingCtor stackOnlyExprStack \
+             exprStackAcrossCall; do
         while IFS= read -r f; do
             mv -f "$f" "$dir/${m}_$(basename "$f")" 2>/dev/null
         done < <(ir_glob_for "$m")
@@ -782,9 +793,170 @@ fi
 echo ""
 
 # ===========================================================================
+# Scenario 11: M4.2 expression-stack / inlinee-receiver scalar replacement.
+#
+# Purpose: prove the astack-slot reconstruction path.  The fixture's
+# `stackOnlyExprStack` allocates a StackOnlyHolder and immediately invokes
+# the small (Path-B-inlinable under default YuhuMaxInlineSize=32) method
+# `compute(int)` on it.  compute calls `bar(int)` (a >32-byte helper kept as
+# a real llvm::CallInst with a statepoint), then reads `v + w` from the
+# receiver — the anchor is LIVE across a statepoint but never flowed through
+# a bytecode `astore`.  Under M4.2 the anchor is bound to the inlinee's
+# entry_state local[0], which bypasses YuhuBlock::set_local; without the
+# `!yuhu.astack_slot` stamp and this_bundle fix added here, EA step 8 skips
+# attach_scalar_object, the interpreter frame comes back with local[0]=null,
+# and HotSpot throws NPE at the getfield.  This scenario asserts the fix.
+#
+# Flags: default COMMON_YUHU_FLAGS (which include YuhuLLVMInlining) plus the
+# three product flags M4.2 gates on.  No size overrides — the fixture is
+# engineered so Path B fires under the shipped defaults.
+# ===========================================================================
+LOG11="$TMP_DIR/scenario11.log"
+echo "=== [11/11] M4.2 expression-stack / inlinee-receiver + DeoptimizeALot ==="
+ir_clean
+"$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
+    -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
+    -XX:+YuhuInlineInitializers \
+    -XX:+YuhuScalarReplacement \
+    -XX:+DeoptimizeALot \
+    -cp . com.example.EscAnalysisTest > "$LOG11" 2>&1
+rc=$?
+pass_fail "inlinee-receiver scalar replacement + DeoptimizeALot" "$LOG11" $rc || overall_rc=1
+
+# No NPE / SIGSEGV / assert / internal error markers.
+if grep -qE "NullPointerException|assert|Internal Error|SIGSEGV|Fatal|recovered error" "$LOG11"; then
+    echo "FAIL: scenario 11 log contains deopt-reconstruction error markers"
+    grep -E "NullPointerException|assert|Internal Error|SIGSEGV|Fatal|recovered error" "$LOG11" | head -8
+    overall_rc=1
+else
+    echo "PASS: no deopt-reconstruction errors for expression-stack receiver"
+fi
+
+# The astack-slot path must actually have been exercised.  Two independent
+# observations, both cheaper and more reliable than an inliner trace:
+#   (a) the anchor carries `!yuhu.astack_slot` in the raw IR -- only possible
+#       if `compute`/`loopRead` was Path-B (alwaysinline) inlined, so the
+#       receiver arrived through entry_state()->set_local rather than a
+#       bytecode `astore`  (a `[Yuhu] Inlining ...` line is not emitted for
+#       Path B, and -XX:+PrintInlining would pollute the error-marker grep
+#       above, so the IR tag is the source of truth here);
+#   (b) EA step 8 attached the scalar with kind=InlineeArg.
+SOS_RAW="$(ir_glob_for 'stackOnlyExprStack' | grep -v Oracle | grep -v 'RS4GC' | grep -v '/_tmp_yuhu_ir_scalar_\|/yuhu_ir_scalar_' | head -1)"
+if [ -n "$SOS_RAW" ]; then
+    if grep -q 'yuhu.astack_slot' "$SOS_RAW"; then
+        echo "PASS: expression-stack anchor carries !yuhu.astack_slot ($SOS_RAW)"
+    else
+        echo "FAIL: no !yuhu.astack_slot stamp on stackOnlyExprStack anchors"
+        overall_rc=1
+    fi
+    if grep -qE "YuhuScalarStep8: .*stackOnlyExprStack.* kind=InlineeArg" "$LOG11"; then
+        echo "PASS: EA step 8 attached scalar via InlineeArg slot binding"
+    else
+        echo "FAIL: no YuhuScalarStep8 kind=InlineeArg trace for stackOnlyExprStack"
+        overall_rc=1
+    fi
+fi
+
+# EA must have scalar-replaced at least one StackOnlyHolder alloc inside
+# stackOnlyExprStack's function.  Trace lines look like:
+#   YuhuEscapeAnalysis: stackOnlyExprStack_..._<N> alloc size=<bytes> -> NoEscape (primitive-only, scalar-replaced)
+if grep -qE "YuhuEscapeAnalysis: stackOnlyExprStack_.*StackOnlyHolder.*scalar-replaced" "$LOG11"; then
+    echo "PASS: StackOnlyHolder receiver scalar-replaced under scenario 11"
+else
+    # Some builds use the method name only; accept that variant too.
+    if grep -qE "YuhuEscapeAnalysis: .*stackOnlyExprStack.*scalar-replaced" "$LOG11"; then
+        echo "PASS: stackOnlyExprStack scalar-replacement trace present"
+    else
+        echo "FAIL: no scalar-replacement trace for stackOnlyExprStack in scenario 11"
+        overall_rc=1
+    fi
+fi
+echo ""
+
+# ===========================================================================
+# M4.3 classifier-guard tripwire (no extra JVM run -- reuses LOG1..LOG11).
+#
+# The M4.3 guard inside classifyAllocation() downgrades a would-be NoEscape
+# allocation to ArgEscape when the anchor reached a frame slot but step 8 has
+# no recorded home for it (`!yuhu.astore_slot` / `!yuhu.astack_slot`, plus
+# operand 1 of `!yuhu.new` for the klass mirror).  Every fixture compiled in
+# scenarios 1..11 DOES have such a home, so the guard must stay dormant here:
+# any hit means either a home-stamping regression (the object would be
+# unreconstructable at deopt -- the guard saves us, but the stamp is broken)
+# or a silently lost scalarization opportunity.  Both deserve a loud failure.
+# ===========================================================================
+M43_REASON="no recorded anchor home"
+M43_HITS="$(grep -h "$M43_REASON" "$TMP_DIR"/scenario*.log 2>/dev/null)"
+if [ -n "$M43_HITS" ]; then
+    echo "FAIL: M4.3 guard fired on the supported corpus (anchor home stamping regressed?)"
+    echo "$M43_HITS" | sort -u | head -8
+    overall_rc=1
+else
+    echo "PASS: M4.3 anchor-home guard dormant across all scenarios (no lost homes)"
+fi
+
+# The guard must not change any verdict that scenarios 3/5/7 assert on: the
+# NoEscape set is identical to the pre-M4.3 baseline.
+for pair in "localPrim:3" "localViaCtor:5" "localViaHelperCtor:7" "stackOnlyExprStack:11"; do
+    m="${pair%%:*}"; want="${pair##*:}"
+    log="$TMP_DIR/scenario${want}.log"
+    if [ -f "$log" ] && grep -qE "EscAnalysisTest::${m}[^ ]* +alloc size=.*-> NoEscape" "$log"; then
+        echo "PASS: ${m}() still NoEscape after M4.3 (scenario ${want})"
+    else
+        echo "FAIL: ${m}() lost its NoEscape verdict under M4.3 (scenario ${want})"
+        overall_rc=1
+    fi
+done
+echo ""
+
+# ===========================================================================
+# Scenario 12 (OPT-IN): expression-stack anchor live across a real call.
+#   YUHU_EXPR_ACROSS_CALL=1 ./test_escape_analysis.sh
+#
+# `exprStackAcrossCall` exploits javac's receiver-before-args evaluation: the
+# fresh StackOnlyHolder sits on the *caller's* operand stack while bar() runs,
+# so it is spilled into a frame slot at the safepoint without ever being
+# astore'd -- the shape M4.3 is meant to catch.  Kept behind the switch because
+# the fixture currently trips a PRE-EXISTING recorder assert instead:
+#   yuhuDebugInformationRecorder.cpp:832  "M4.2: stackmap deopt section
+#   shorter than mirror field count"
+# EA step 8 attaches mirror fields per gc.statepoint *instruction*, but
+# attach_mirror_fields keys the side table by statepoint *id*, and this
+# function's RS4GC IR has 14 statepoint calls for only 9 distinct ids (the
+# safepoint-poll helper id is reused on 5 instructions), so mirror_fields
+# reaches 5x the per-record deopt count.  Un-gate once that is fixed; the
+# expectation is then "big-acrossCall" OK plus an M4.3 guard hit below.
+# ===========================================================================
+if [ "${YUHU_EXPR_ACROSS_CALL:-0}" = "1" ]; then
+    LOG12="$TMP_DIR/scenario12.log"
+    echo "=== [12] M4.3 expression-stack-across-call probe (opt-in) ==="
+    ir_clean
+    "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
+        -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
+        -XX:+YuhuInlineInitializers \
+        -XX:+YuhuScalarReplacement \
+        -XX:+DeoptimizeALot \
+        -Dyuhu.exprAcrossCall=true \
+        -cp . com.example.EscAnalysisTest > "$LOG12" 2>&1
+    rc=$?
+    if grep -q "shorter than mirror field count" "$LOG12"; then
+        echo "KNOWN-ISSUE: scenario 12 hits the duplicate-statepoint-id mirror assert"
+        grep -m1 "shorter than mirror field count" "$LOG12"
+    else
+        pass_fail "expression-stack across call" "$LOG12" $rc || overall_rc=1
+        if grep -q "$M43_REASON" "$LOG12"; then
+            echo "PASS: M4.3 guard fires on the homeless operand-stack anchor"
+        else
+            echo "WARN: M4.3 guard did not fire -- fixture shape changed?"
+        fi
+    fi
+    echo ""
+fi
+
+# ===========================================================================
 echo ""
 if [ "$overall_rc" -eq 0 ]; then
-    echo "test_escape_analysis.sh: ALL 10 SCENARIOS PASSED"
+    echo "test_escape_analysis.sh: ALL 11 SCENARIOS PASSED"
 else
     echo "test_escape_analysis.sh: FAILURES DETECTED (rc=$overall_rc)"
 fi

@@ -149,6 +149,19 @@ bool asFrameSlot(const Value *Addr, const llvm::DataLayout &DL,
 // still trace those references, so stack-allocation is unsafe for them).  The
 // header stores (mark word = i64, klass = i64 after narrow-klass encoding) do
 // NOT trigger the flag because their value types are integers.
+//
+// M4.3: the anchor-home guard below needs the same metadata reader that step 8
+// uses; defined further down next to its other callers.
+static bool readIntMetadataOp(const llvm::Instruction *I, const char *Tag,
+                              unsigned Op, jint &Out);
+
+// M4.3: a NoEscape verdict additionally requires the anchor to have a recorded
+// deopt home whenever it was spilled into a frame slot -- see the anchor-home
+// guard at the end of this function.  Frame-state visibility without a home is
+// unreconstructable, so it degrades to ArgEscape rather than NoEscape.  The
+// `!yuhu.astore_slot` / `!yuhu.astack_slot` stamps are emitted under
+// YuhuEscapeAnalysis (together with `!yuhu.new` itself), while the guard itself
+// only runs when YuhuScalarReplacement enables the materialization it protects.
 YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &DL,
                                    const Function *F, const char *&Reason,
                                    bool &Out_HasRefField) {
@@ -339,7 +352,43 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
         return YuhuEscapeState::ArgEscape;
       }
     }
-  }
+
+    // M4.3 guard: anything that reached a frame slot is interpreter-visible at a
+    // safepoint, so a deopt there MUST be able to materialize it again.  Step 8
+    // can only do that through a recorded home: `!yuhu.astore_slot` (bytecode
+    // astore, stamped in YuhuBlock::set_local) or `!yuhu.astack_slot` (inlinee
+    // entry_state arg, stamped in the YuhuInlineBlock constructor and in
+    // do_call's Path-B arg binding), plus a registered klass mirror in operand 1
+    // of `!yuhu.new`.  A spill with no home makes step 8 skip
+    // attach_scalar_object silently: the ObjectValue never enters the pool, the
+    // reconstructed frame loses the object, and the first field access reads
+    // whatever the decacher left there.  Refuse instead of mis-reconstructing.
+    //
+    // Only meaningful when the scalarizing transform is actually enabled: with
+    // YuhuScalarReplacement off, EA is analysis-only, step 8 never attaches and
+    // do_new deliberately records pool index -1, so applying the rule there
+    // would downgrade verdicts for a flag that cannot affect correctness.
+    //
+    // The converse is NOT a hazard, which is why the trigger is "spilled" rather
+    // than "live across a call": an anchor that survives a call purely as an SSA
+    // temporary is absent from the reconstructed frame state, so the interpreter
+    // recomputes it from the surviving state and nothing needs materializing.
+      const llvm::Instruction *AnchorI = llvm::dyn_cast<llvm::Instruction>(Anchor);
+      jint SlotAstore = -1, SlotAStack = -1, KlassPoolIdx = -1;
+      readIntMetadataOp(AnchorI, "yuhu.astore_slot", 0, SlotAstore);
+      readIntMetadataOp(AnchorI, "yuhu.astack_slot", 0, SlotAStack);
+      readIntMetadataOp(AnchorI, "yuhu.new", 1, KlassPoolIdx);
+      if (SlotAstore < 0 && SlotAStack < 0) {
+        Reason = "spilled to a frame slot with no recorded anchor home "
+                 "(deopt could not reconstruct it)";
+        return YuhuEscapeState::ArgEscape;
+      }
+      if (KlassPoolIdx < 0) {
+        Reason = "spilled to a frame slot without a klass mirror "
+                 "(ObjectValue cannot be built)";
+        return YuhuEscapeState::ArgEscape;
+      }
+    }
 
   Reason = "confined to the method";
   return YuhuEscapeState::NoEscape;
@@ -360,6 +409,13 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
 //     top is not advanced past an uninitialized region -- otherwise the next
 //     Universe::verify trips Klass::decode_klass_not_null(0).
 //   - The slow-path allocation call (tagged !yuhu.alloc_slowpath) is erased.
+//     Both erasures are scoped to the instructions carrying *this candidate's*
+//     allocation id (third operand of !yuhu.new, mirrored by do_new into the
+//     fast/slow-path tags); see the MyAllocId / tagIsMine filter below.  A
+//     method may hold several allocations while scalarReplace runs once per
+//     candidate, and a whole-function scan would strip a non-scalarized
+//     sibling's allocation code too, leaving its anchor to load a never-written
+//     thread->vm_result (null) and fault on the first putfield.
 //   - Subsequent ADCE+SROA+DSE+SimplifyCFG clean up the dead allocation code.
 //
 // Safety: the caller guarantees the anchor is NoEscape and primitive-only.
@@ -544,11 +600,49 @@ static bool readStatepointId(llvm::CallInst *CI, uint64_t &Out) {
   return true;
 }
 
+// Read the signed 32-bit constant stored at operand `Op` of the instruction
+// metadata `Tag` (used for `!yuhu.new`'s pool index / allocation id and for the
+// `!yuhu.alloc_fastpath` / `!yuhu.alloc_slowpath` ids).  Returns false when the
+// tag is missing, shorter than Op + 1, or holds a non-constant operand, so the
+// caller can fall back to the pre-M4.2 behavior.
+static bool readIntMetadataOp(const llvm::Instruction *I, const char *Tag,
+                              unsigned Op, jint &Out) {
+  if (I == nullptr)
+    return false;
+  llvm::MDNode *MD = I->getMetadata(Tag);
+  if (MD == nullptr || MD->getNumOperands() <= Op)
+    return false;
+  if (auto *CAM = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(MD->getOperand(Op)))
+    if (auto *CI = llvm::dyn_cast<llvm::ConstantInt>(CAM->getValue())) {
+      Out = (jint)CI->getSExtValue();
+      return true;
+    }
+  return false;
+}
+
 static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Function &F, unsigned Idx) {
   LLVMContext &Ctx = F.getContext();
   llvm::Type *Int8Ty = llvm::Type::getInt8Ty(Ctx);
   llvm::PointerType *AS1 = llvm::cast<llvm::PointerType>(Anchor->getType());  // addrspace(1)
   unsigned AS = AS1->getAddressSpace();
+
+  // M4.2 (scenario 11): this candidate's allocation id, the third operand of
+  // `!yuhu.new` (0 = size, 1 = klass-mirror pool index).  do_new mirrors the
+  // same id into every `!yuhu.alloc_fastpath` / `!yuhu.alloc_slowpath` tag it
+  // emits for this allocation.  A method may contain several allocations while
+  // scalarReplace runs once per candidate: without the id-filtered erasure a
+  // non-scalarized sibling loses its TLAB bump / Eden CAS / runtime call, its
+  // anchor then reads a never-written thread->vm_result, and the first putfield
+  // on that null takes an implicit-null SIGSEGV.  IR predating the id operand
+  // (single- or two-operand `!yuhu.new`) keeps the original whole-function scan.
+  jint MyAllocId = -1;
+  const bool HaveAllocId = readIntMetadataOp(Anchor, "yuhu.new", 2, MyAllocId);
+  auto tagIsMine = [&](const llvm::Instruction *I, const char *Tag) -> bool {
+    if (!HaveAllocId)
+      return true;
+    jint Tid = -1;
+    return readIntMetadataOp(I, Tag, 0, Tid) && Tid == MyAllocId;
+  };
 
   // Diagnostic helper: writes the whole module (so metadata attachments
   // serialize too) to a per-step file after each major mutation inside
@@ -644,7 +738,7 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
     llvm::SmallVector<llvm::Instruction *, 4> Tagged;
     for (llvm::BasicBlock &BB : F)
       for (llvm::Instruction &I : BB)
-        if (I.getMetadata("yuhu.alloc_fastpath"))
+        if (I.getMetadata("yuhu.alloc_fastpath") && tagIsMine(&I, "yuhu.alloc_fastpath"))
           Tagged.push_back(&I);
     for (llvm::Instruction *I : Tagged) {
       if (llvm::AtomicCmpXchgInst *CAS =
@@ -800,7 +894,7 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
   for (llvm::BasicBlock &BB : F) {
     for (llvm::Instruction &I : BB) {
       if (auto *CI = llvm::dyn_cast<llvm::CallInst>(&I))
-        if (CI->getMetadata("yuhu.alloc_slowpath"))
+        if (CI->getMetadata("yuhu.alloc_slowpath") && tagIsMine(CI, "yuhu.alloc_slowpath"))
           SlowCalls.push_back(CI);
     }
   }
@@ -920,9 +1014,21 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
           // instruction metadata carried verbatim across LLVM cloning passes
           // (AlwaysInliner / LoopUnroll / LoopRotate), so this works for
           // inlined-internal allocations as well as top-level ones.
+          //
+          // M4.2 (scenario 11): an anchor that reaches an inlinee's
+          // entry_state()->set_local (Path A YuhuInlineBlock) or is passed as
+          // a Path B alwaysinline arg gets `!yuhu.astack_slot` stamped instead
+          // of `!yuhu.astore_slot` — neither binding goes through
+          // YuhuBlock::set_local, so no astore stamp fires.  If the anchor is
+          // ALSO bytecode-`astore`'d in the outer method (both tags present),
+          // prefer astore_slot: an outer-slot spill is what GC and describe_scope
+          // need for the caller scope, and it was written by an explicit
+          // user-visible store.  The inlinee-arg binding only describes how
+          // the anchor entered the inlinee's locals, not the caller-side home.
           {
             jobject klass_mirror = NULL;
             int slot_index = -1;
+            uint8_t slot_kind = (uint8_t)ScalarSlotKind_Local;
             if (auto *AnchorTag = Anchor->getMetadata("yuhu.new")) {
               if (AnchorTag->getNumOperands() >= 2) {
                 if (auto *CAM = dyn_cast_or_null<ConstantAsMetadata>(AnchorTag->getOperand(1))) {
@@ -933,17 +1039,45 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
                 }
               }
             }
+            bool have_astore = false;
             if (auto *SlotTag = Anchor->getMetadata("yuhu.astore_slot")) {
               if (SlotTag->getNumOperands() >= 1) {
                 if (auto *CAM = dyn_cast_or_null<ConstantAsMetadata>(SlotTag->getOperand(0))) {
                   if (auto *CI = dyn_cast<ConstantInt>(CAM->getValue())) {
                     slot_index = (int)CI->getSExtValue();
+                    slot_kind = (uint8_t)ScalarSlotKind_Local;
+                    have_astore = true;
+                  }
+                }
+              }
+            }
+            if (!have_astore) {
+              if (auto *StackTag = Anchor->getMetadata("yuhu.astack_slot")) {
+                if (StackTag->getNumOperands() >= 1) {
+                  if (auto *CAM = dyn_cast_or_null<ConstantAsMetadata>(StackTag->getOperand(0))) {
+                    if (auto *CI = dyn_cast<ConstantInt>(CAM->getValue())) {
+                      slot_index = (int)CI->getSExtValue();
+                      slot_kind = (uint8_t)ScalarSlotKind_InlineeArg;
+                    }
                   }
                 }
               }
             }
             if (klass_mirror != NULL && slot_index >= 0) {
-              rec->attach_scalar_object(SiteId, (int)Idx, klass_mirror, slot_index);
+              if (YuhuTraceEscapeAnalysis) {
+                // M4.2 (scenario 11): make the binding source observable -- a
+                // Local slot is the classic `astore` shape (M4.1), InlineeArg is
+                // the expression-stack / receiver shape that only the
+                // `!yuhu.astack_slot` stamp can produce.
+                errs() << "YuhuScalarStep8: " << F.getName() << " idx=" << Idx
+                       << " slot=" << slot_index
+                       << " kind="
+                       << (slot_kind == (uint8_t)ScalarSlotKind_InlineeArg
+                               ? "InlineeArg" : "Local")
+                       << "\n";
+              }
+              rec->attach_scalar_object(SiteId, (int)Idx, klass_mirror, slot_index,
+                                        slot_kind);
             }
           }
         }

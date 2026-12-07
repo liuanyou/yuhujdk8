@@ -1675,14 +1675,37 @@ bool YuhuTopLevelBlock::do_llvm_inline_call(YuhuFunction*        func,
   std::vector<llvm::Value*> call_args;
   int arg_slots = call_method->arg_size();
 
+  // M4.2 (scenario 11): track the inlinee's local-slot index for each
+  // argument we bind.  For a Path B alwaysinline callee, YuhuInlineEntryCacher
+  // binds each inlinee local slot to the corresponding llvm::Argument*, but
+  // that pointer is a Value, not an Instruction, so record_anchor_slot's
+  // dyn_cast<Instruction> check would reject it.  Instead we stamp the
+  // caller-side anchor instruction (the actual llvm::Instruction marked
+  // !yuhu.new) with `!yuhu.astack_slot` here, so EA step 8 can still resolve
+  // slot_index after AlwaysInlinerPass RAUWs the Argument away and the
+  // anchor becomes the live SSA value for this local slot.  Receiver is
+  // always inlinee local[0] for non-static; subsequent Java parameters follow
+  // in declaration order and occupy `size(sig->type_at(k))` slots each.
+  // The stamps are gated on YuhuEscapeAnalysis (the flag that emits !yuhu.new)
+  // rather than YuhuScalarReplacement so the classifier's anchor-home rule sees
+  // the same metadata with the transform switched off.
+  int inlinee_local_index = 0;
+
   int i = arg_slots - 1;
   if (!is_static) {
     YuhuValue* recv_val = xstack(i);
-    call_args.push_back(recv_val->jobject_value());
+    llvm::Value* recv_lv = recv_val->jobject_value();
+    call_args.push_back(recv_lv);
+    if (YuhuEscapeAnalysis && recv_val->is_jobject() && recv_lv != NULL) {
+      YuhuDebugInformationRecorder::get()->record_anchor_stack_slot((void*)recv_lv,
+                                                                    inlinee_local_index);
+    }
+    inlinee_local_index += 1;  // receiver occupies one local slot
     i--;
   }
   for (; i >= 0; i--) {
     YuhuValue* v = xstack(i);
+    int slot_size = 1;
     switch (v->basic_type()) {
       case T_BOOLEAN:
       case T_BYTE:
@@ -1694,6 +1717,7 @@ bool YuhuTopLevelBlock::do_llvm_inline_call(YuhuFunction*        func,
       case T_LONG:
         call_args.push_back(v->jlong_value());
         i--;  // skip the padding slot of the two-word value
+        slot_size = 2;
         break;
       case T_FLOAT:
         call_args.push_back(v->jfloat_value());
@@ -1701,14 +1725,22 @@ bool YuhuTopLevelBlock::do_llvm_inline_call(YuhuFunction*        func,
       case T_DOUBLE:
         call_args.push_back(v->jdouble_value());
         i--;  // skip the padding slot of the two-word value
+        slot_size = 2;
         break;
       case T_OBJECT:
-      case T_ARRAY:
-        call_args.push_back(v->jobject_value());
+      case T_ARRAY: {
+        llvm::Value* lv = v->jobject_value();
+        call_args.push_back(lv);
+        if (YuhuEscapeAnalysis && lv != NULL) {
+          YuhuDebugInformationRecorder::get()->record_anchor_stack_slot((void*)lv,
+                                                                        inlinee_local_index);
+        }
         break;
+      }
       default:
         ShouldNotReachHere();
     }
+    inlinee_local_index += slot_size;
   }
 
   // Pop the receiver (if any) and the arguments off the expression stack.  The
@@ -2644,6 +2676,27 @@ void YuhuTopLevelBlock::do_new() {
   ciInstanceKlass* klass = iter()->get_klass(will_link)->as_instance_klass();
   assert(will_link, "typeflow responsibility");
 
+  // M4.2 (scenario 11): a unique id for THIS allocation, mirrored into every
+  // escape-analysis tag this `new` emits (`!yuhu.alloc_fastpath` on the TLAB
+  // bump, the shared-Eden CAS and the zero-init memset, `!yuhu.alloc_slowpath`
+  // on the runtime call, and a third operand on the anchor's `!yuhu.new`).
+  // A method may hold several allocations while scalarReplace runs once per
+  // candidate; without an id the two tag-driven erasure passes cannot tell
+  // their own allocation's heap side effects from a sibling's, so scalarizing
+  // one `new` also stripped the bump/CAS/runtime call of a NON-scalarized
+  // sibling, whose anchor then loaded null out of thread->vm_result and the
+  // first putfield on it took an implicit-null SIGSEGV.
+  static volatile jint alloc_id_seq = 0;
+  const jint alloc_id = YuhuEscapeAnalysis ? Atomic::add(1, &alloc_id_seq) : 0;
+  // llvm::-qualified: HotSpot declares its own global ::Metadata (codeBlob.hpp).
+  llvm::MDNode *alloc_tag = NULL;
+  if (YuhuEscapeAnalysis) {
+    SmallVector<llvm::Metadata *, 1> id_ops;
+    id_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
+      llvm::Type::getInt32Ty(builder()->getContext()), alloc_id)));
+    alloc_tag = llvm::MDNode::get(builder()->getContext(), id_ops);
+  }
+
   BasicBlock *got_tlab            = NULL;
   BasicBlock *heap_alloc          = NULL;
   BasicBlock *retry               = NULL;
@@ -2735,8 +2788,7 @@ void YuhuTopLevelBlock::do_new() {
       // Universe::verify trips Klass::decode_klass_not_null(0).
       llvm::StoreInst *TlabBump = builder()->CreateStore(new_top, top_addr);
       if (YuhuEscapeAnalysis)
-        TlabBump->setMetadata("yuhu.alloc_fastpath",
-          MDNode::get(builder()->getContext(), {}));
+        TlabBump->setMetadata("yuhu.alloc_fastpath", alloc_tag);
       builder()->CreateBr(initialize);
 
       if (allow_shared_alloc) {
@@ -2791,8 +2843,7 @@ void YuhuTopLevelBlock::do_new() {
       // by the TLAB bump; scalarReplace RAUWs it with {0, true} so the CAS
       // is skipped without leaving a dangling extractvalue.
       if (YuhuEscapeAnalysis)
-        llvm::cast<llvm::Instruction>(check)->setMetadata("yuhu.alloc_fastpath",
-          MDNode::get(builder()->getContext(), {}));
+        llvm::cast<llvm::Instruction>(check)->setMetadata("yuhu.alloc_fastpath", alloc_tag);
       builder()->CreateCondBr(success, initialize, retry);
     } // allow_shared_alloc
 
@@ -2827,8 +2878,7 @@ void YuhuTopLevelBlock::do_new() {
       LLVMValue::jint_constant(size_in_bytes),
       LLVMValue::jint_constant(HeapWordSize));
     if (YuhuEscapeAnalysis)
-      ZeroInit->setMetadata("yuhu.alloc_fastpath",
-        MDNode::get(builder()->getContext(), {}));
+      ZeroInit->setMetadata("yuhu.alloc_fastpath", alloc_tag);
 
     Value *mark_addr = builder()->CreateAddressOfStructEntry(
       fast_object, in_ByteSize(oopDesc::mark_offset_in_bytes()),
@@ -2870,8 +2920,7 @@ void YuhuTopLevelBlock::do_new() {
   // side-effectful call without an explicit hint).  Emitted only when the
   // escape-analysis feature is on, preserving byte-identical IR off-path.
   if (YuhuEscapeAnalysis)
-    slow_alloc_call->setMetadata("yuhu.alloc_slowpath",
-      MDNode::get(builder()->getContext(), {}));
+    slow_alloc_call->setMetadata("yuhu.alloc_slowpath", alloc_tag);
 
   // Push the object
   if (push_object) {
@@ -2903,15 +2952,22 @@ void YuhuTopLevelBlock::do_new() {
     // llvm::-qualified: HotSpot declares its own global ::Metadata (codeBlob.hpp)
     // and ::Type (opto/phaseX.hpp).
     int pool_idx = -1;
-    if (YuhuScalarReplacement) {
+    if (YuhuEscapeAnalysis) {
       jobject mirror = klass->java_mirror()->constant_encoding();
       pool_idx = YuhuDebugInformationRecorder::get()->register_klass_mirror(mirror);
     }
-    SmallVector<llvm::Metadata *, 2> size_ops;
+    SmallVector<llvm::Metadata *, 3> size_ops;
     size_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
       llvm::Type::getInt64Ty(builder()->getContext()), alloc_size)));
     size_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
       llvm::Type::getInt32Ty(builder()->getContext()), pool_idx)));
+    // Third operand: the allocation id shared with the alloc_fastpath /
+    // alloc_slowpath tags, so scalarReplace erases only this allocation's
+    // heap side effects.  Older single/two-operand shapes stay readable by
+    // the EA fallback (no id => erase every tagged instruction, the M3
+    // behavior that was correct while each candidate was the only one).
+    size_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
+      llvm::Type::getInt32Ty(builder()->getContext()), alloc_id)));
     // setMetadata(StringRef, ...) is public on llvm::Instruction, protected on
     // llvm::Value; the anchor (fast/slow phi or the new_instance result) is
     // always an instruction.
