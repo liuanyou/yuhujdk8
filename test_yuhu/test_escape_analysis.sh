@@ -68,6 +68,18 @@
 #        end of this script, which fails if that reason ever fires on the
 #        supported corpus (the guard is an invariant, not a silent loss of a
 #        scalarization opportunity).
+#  12. M4.3 multi-object / multi-scope homes: `twoScalarsAcrossCall` keeps TWO
+#        scalarized oops live across the same statepoints, and one anchor is
+#        bound in three different scopes (caller astore + inlined <init> and
+#        compute receivers).  Step 8 must report every home per anchor and the
+#        recorder must graft the one ObjectValue onto each (scope, slot) pair,
+#        with the mirror fields split per object inside one stackmap bundle.
+#  13. M4.3 duplicate statepoint ids: `exprStackAcrossCall` has more gc.statepoint
+#        calls than distinct statepoint ids, which used to inflate the per-id
+#        mirror_fields table past what any single stackmap record carries
+#        ("stackmap deopt section shorter than mirror field count").  The attach
+#        helpers are idempotent per (site, object) now, so this is a permanent
+#        regression (still opt-in at the fixture level via -Dyuhu.exprAcrossCall).
 #
 # All Yuhu scenarios run with -XX:+YuhuLLVMInlining so the classifier is
 # exercised on the post-AlwaysInliner IR shape (Path B callees merged into
@@ -82,9 +94,12 @@
 #   - Dumped function names carry a _t<timestamp>_<n> suffix, so method-name
 #     greps must NOT anchor on a trailing space.
 #
-# IR files: current builds write /tmp/yuhu_ir_RS4GC_<func>.ll (saveIRToFile)
-# plus a pre-runGCPasses /tmp/yuhu_ir_<func>.ll (yuhuCompiler); older images
-# wrote _tmp_yuhu_ir_* next to the script.  Both locations are probed.
+# IR files: saveIRToFile (post-runGCPasses) and yuhuCompiler (entry dump) both
+# build an absolute-looking "/tmp/yuhu_ir[_RS4GC]_<func>.ll" name and then run
+# the path through the ':'/'/'/' ' -> '_' sanitizer, which rewrites the leading
+# slash too.  The dumps therefore land in the JVM's CWD as
+# "_tmp_yuhu_ir[_RS4GC]_<func>.ll", NOT in /tmp; both locations are probed
+# anyway so a build that ever fixes the sanitizer still works.
 
 set -u
 
@@ -155,7 +170,7 @@ ir_clean() {
     local m f
     for m in localPrim escaping synchronizedHolder localViaCtor viaRefCtor viaFinalCtor \
              localViaHelperCtor viaPublishingCtor viaPassingCtor stackOnlyExprStack \
-             exprStackAcrossCall; do
+             exprStackAcrossCall twoScalarsAcrossCall; do
         while IFS= read -r f; do rm -f "$f"; done < <(ir_glob_for "$m")
     done
 }
@@ -167,7 +182,7 @@ ir_collect() {
     i=0
     for m in localPrim escaping synchronizedHolder localViaCtor viaRefCtor viaFinalCtor \
              localViaHelperCtor viaPublishingCtor viaPassingCtor stackOnlyExprStack \
-             exprStackAcrossCall; do
+             exprStackAcrossCall twoScalarsAcrossCall; do
         while IFS= read -r f; do
             mv -f "$f" "$dir/${m}_$(basename "$f")" 2>/dev/null
         done < <(ir_glob_for "$m")
@@ -204,7 +219,7 @@ overall_rc=0
 # Scenario 1: stock JVM baseline — fixture oracle self-consistent.
 # ===========================================================================
 LOG1="$TMP_DIR/scenario1.log"
-echo "=== [1/10] Baseline (stock JVM, no Yuhu flags) ==="
+echo "=== [1/13] Baseline (stock JVM, no Yuhu flags) ==="
 ir_clean
 "$JAVA" -cp . com.example.EscAnalysisTest > "$LOG1" 2>&1
 rc=$?
@@ -240,7 +255,7 @@ echo ""
 # ===========================================================================
 LOG2="$TMP_DIR/scenario2.log"
 IR2_DIR="$TMP_DIR/ir_off"
-echo "=== [2/10] CONTROL: -YuhuEscapeAnalysis ==="
+echo "=== [2/13] CONTROL: -YuhuEscapeAnalysis ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:-YuhuEscapeAnalysis \
     -cp . com.example.EscAnalysisTest > "$LOG2" 2>&1
@@ -281,7 +296,7 @@ echo ""
 # ===========================================================================
 LOG3="$TMP_DIR/scenario3.log"
 IR3_DIR="$TMP_DIR/ir_on"
-echo "=== [3/10] TEST: +YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis ==="
+echo "=== [3/13] TEST: +YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
     -cp . com.example.EscAnalysisTest > "$LOG3" 2>&1
@@ -351,7 +366,7 @@ echo ""
 # Classification is semantically transparent; oracle must still hold.
 # ===========================================================================
 LOG4="$TMP_DIR/scenario4.log"
-echo "=== [4/10] STRESS: +YuhuEscapeAnalysis +DeoptimizeALot ==="
+echo "=== [4/13] STRESS: +YuhuEscapeAnalysis +DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:+YuhuEscapeAnalysis -XX:+DeoptimizeALot \
     -cp . com.example.EscAnalysisTest > "$LOG4" 2>&1
@@ -366,7 +381,7 @@ echo ""
 # ===========================================================================
 LOG5="$TMP_DIR/scenario5.log"
 IR5_DIR="$TMP_DIR/ir_inline_on"
-echo "=== [5/10] M3-pre TEST: +YuhuInlineInitializers ==="
+echo "=== [5/13] M3-pre TEST: +YuhuInlineInitializers ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -427,6 +442,8 @@ if [ -n "$localvia_entry5" ]; then
     fi
 else
     echo "FAIL: no localViaCtor entry IR dump to inspect"
+    echo "      looked for: $IR5_DIR/localViaCtor__tmp_yuhu_ir_*.ll (non-RS4GC)"
+    ls -1 "$IR5_DIR" 2>/dev/null | head -8
     overall_rc=1
 fi
 echo ""
@@ -436,7 +453,7 @@ echo ""
 # Inlined <init> must not corrupt the deopt bundles or inline-tree replay.
 # ===========================================================================
 LOG6="$TMP_DIR/scenario6.log"
-echo "=== [6/10] M3-pre STRESS: +YuhuInlineInitializers +DeoptimizeALot ==="
+echo "=== [6/13] M3-pre STRESS: +YuhuInlineInitializers +DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuInlineInitializers -XX:+DeoptimizeALot \
@@ -455,7 +472,7 @@ echo ""
 # ===========================================================================
 LOG7="$TMP_DIR/scenario7.log"
 IR7_DIR="$TMP_DIR/ir_broad_on"
-echo "=== [7/10] M3-pre+ BROAD-GATE TEST ==="
+echo "=== [7/13] M3-pre+ BROAD-GATE TEST ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -531,6 +548,8 @@ for m in localViaHelperCtor viaPublishingCtor viaPassingCtor viaRefCtor; do
         fi
     else
         echo "FAIL: no ${m} entry IR dump to inspect"
+        echo "      looked for: $IR7_DIR/${m}__tmp_yuhu_ir_*.ll (non-RS4GC)"
+        ls -1 "$IR7_DIR" 2>/dev/null | grep "^${m}" | head -8
         overall_rc=1
     fi
 done
@@ -546,7 +565,7 @@ echo ""
 # ===========================================================================
 LOG8="$TMP_DIR/scenario8.log"
 IR8_DIR="$TMP_DIR/ir_broad_off"
-echo "=== [8/10] M3-pre+ BROAD-GATE FLAG-OFF CONTROL ==="
+echo "=== [8/13] M3-pre+ BROAD-GATE FLAG-OFF CONTROL ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -637,7 +656,7 @@ echo ""
 # ===========================================================================
 LOG9="$TMP_DIR/scenario9.log"
 IR9_DIR="$TMP_DIR/ir_scalar_on"
-echo "=== [9/10] M3 SCALAR REPLACEMENT TEST ==="
+echo "=== [9/13] M3 SCALAR REPLACEMENT TEST ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -758,7 +777,7 @@ echo ""
 # assert `scalar-replaced` plus a non-null ObjectValue pool dump.
 # ===========================================================================
 LOG10="$TMP_DIR/scenario10.log"
-echo "=== [10/10] M4.1 SCALAR REPLACEMENT + DeoptimizeALot ==="
+echo "=== [10/13] M4.1 SCALAR REPLACEMENT + DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -812,7 +831,7 @@ echo ""
 # engineered so Path B fires under the shipped defaults.
 # ===========================================================================
 LOG11="$TMP_DIR/scenario11.log"
-echo "=== [11/11] M4.2 expression-stack / inlinee-receiver + DeoptimizeALot ==="
+echo "=== [11/13] M4.2 expression-stack / inlinee-receiver + DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -874,13 +893,140 @@ fi
 echo ""
 
 # ===========================================================================
-# M4.3 classifier-guard tripwire (no extra JVM run -- reuses LOG1..LOG11).
+# Scenario 12: M4.3 TWO scalarized objects, and homes spread over scopes.
+#
+# Purpose: prove the multi-object mirror partition AND the per-scope home
+# resolution.  `twoScalarsAcrossCall` keeps a PrimHolder (local 11) and a
+# StackOnlyHolder (local 12) live across the non-inlinable bar() call, then
+# reads both holders' fields AND calls the Path-B-inlined h2.compute(N), which
+# itself calls bar().  So one compile carries:
+#   - two candidates sharing every statepoint (distinct idx= on one site=),
+#   - an anchor with THREE homes: the caller's `astore` slot plus the inlined
+#     <init>'s and compute's receiver slots (each in a different scope).
+# Before M4.3 EA kept only the caller-side `astore` home and the recorder
+# tagged every home with chain[0], so a deopt whose innermost scope was the
+# inlinee reconstructed null locals/receivers -> NPE at the first field read
+# (EscAnalysisTest.java:825 / StackOnlyHolder.compute:654).
+#
+# Assertions, in increasing strength:
+#   (a) the run is clean (oracle equality, no NPE / assert / crash markers);
+#   (b) EA attached two distinct candidates at one call site;
+#   (c) the receiver anchor reports more than one home, mixing a locals home
+#       (`loc`) with at least one inlinee-argument home (`arg`);
+#   (d) the recorder saw both mirror groups per machine-code site and partitioned
+#       the stackmap accordingly (scalar_objects=2, one mirror slot per field).
+# ===========================================================================
+LOG12="$TMP_DIR/scenario12.log"
+SM12="$TMP_DIR/scenario12.stackmap.txt"
+echo "=== [12/13] M4.3 multi-object + multi-scope homes + DeoptimizeALot ==="
+ir_clean
+rm -f "$SM12"
+"$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
+    -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
+    -XX:+YuhuInlineInitializers \
+    -XX:+YuhuScalarReplacement \
+    -XX:+DeoptimizeALot \
+    -XX:+YuhuTraceOffset -XX:YuhuStackMapFile="$SM12" \
+    -cp . com.example.EscAnalysisTest > "$LOG12" 2>&1
+rc=$?
+pass_fail "two scalarized objects across an inlined call" "$LOG12" $rc || overall_rc=1
+
+if grep -qE "NullPointerException|assert|Internal Error|SIGSEGV|Fatal|recovered error" "$LOG12"; then
+    echo "FAIL: scenario 12 log contains deopt-reconstruction error markers"
+    grep -E "NullPointerException|assert|Internal Error|SIGSEGV|Fatal|recovered error" "$LOG12" | head -8
+    overall_rc=1
+else
+    echo "PASS: no deopt-reconstruction errors with two scalarized objects"
+fi
+
+# (b) one call site carrying two candidate ids.
+if grep -qE "YuhuScalarStep8: .*twoScalarsAcrossCall.* idx=1 " "$LOG12" \
+   && grep -qE "YuhuScalarStep8: .*twoScalarsAcrossCall.* idx=0 " "$LOG12"; then
+    SITE_SHARES="$(grep -oE "YuhuScalarStep8: [^ ]*twoScalarsAcrossCall[^ ]* idx=[0-9]+ site=[0-9]+" "$LOG12" \
+                   | awk '{print $NF}' | sort | uniq -c | awk '$1>=2{print $2; exit}')"
+    if [ -n "$SITE_SHARES" ]; then
+        echo "PASS: statepoint $SITE_SHARES carries two scalar candidates (per-object mirror groups)"
+    else
+        # Distinct sites per candidate are still correct; only the group
+        # labelling matters.  Report it as a pass with the observed shape.
+        echo "PASS: two scalar candidates attached (each on its own statepoint set)"
+    fi
+else
+    echo "FAIL: scenario 12 did not attach two scalar candidates in twoScalarsAcrossCall"
+    grep -E "YuhuScalarStep8: .*twoScalarsAcrossCall" "$LOG12" | head -4
+    overall_rc=1
+fi
+
+# (c) the multi-home list: the receiver anchor must carry a locals home AND an
+# inlinee-argument home, which is exactly what the M4.3 scope resolution needs.
+if grep -qE "YuhuScalarStep8: .*twoScalarsAcrossCall.* homes=[2-9].*\[[0-9]+:loc.*\[[0-9]+:arg" "$LOG12"; then
+    echo "PASS: anchor reports homes across scopes (locals + inlinee-arg)"
+else
+    echo "FAIL: no multi-scope home list for twoScalarsAcrossCall anchors"
+    grep -E "YuhuScalarStep8: .*twoScalarsAcrossCall.* homes=" "$LOG12" | sort -u | head -4
+    overall_rc=1
+fi
+
+# (d) the recorder-side partition, per emitted machine-code record.
+if [ -f "$SM12" ] && grep -qE "\[StackMap\] statepoint=[0-9]+ scalar_objects=2 mirror_fields=[4-9]" "$SM12"; then
+    echo "PASS: stackmap trace shows both mirror groups at one site"
+else
+    echo "FAIL: no scalar_objects=2 record in the stackmap trace"
+    [ -f "$SM12" ] && grep -m4 "scalar_objects=" "$SM12"
+    overall_rc=1
+fi
+
+# A home whose scope is not on the site's chain is dropped (the object was
+# never spilled into a described slot there); an UNRESOLVED scope falls back to
+# chain[0].  The fallback must stay rare -- it is what hid the M4.3 bug.
+if [ -f "$SM12" ]; then
+    DROPPED="$(grep -c "scope not in chain" "$SM12" 2>/dev/null || true)"
+    echo "INFO: scalar homes dropped because their scope is off-chain: ${DROPPED:-0}"
+fi
+echo ""
+
+# ===========================================================================
+# Scenario 13: M4.3 duplicate-statepoint-id inflation (was the opt-in probe).
+#
+# `exprStackAcrossCall` exploits javac's receiver-before-args evaluation: the
+# fresh StackOnlyHolder sits on the caller's operand stack while bar() runs, so
+# it is spilled into a frame slot without ever being astore'd.  Its RS4GC IR has
+# 14 gc.statepoint calls carrying only 9 distinct ids (the safepoint-poll helper
+# id is reused on several instructions), which used to make the per-id
+# mirror_fields table reach 5x the mirror slots of any single stackmap record:
+#   assert(... total_deopt >= mirror_count ...): M4.2: stackmap deopt section
+#   shorter than mirror field count
+# attach_mirror_fields / attach_scalar_object are now idempotent per
+# (site, object), so the table matches what each record carries.  Un-gated.
+# ===========================================================================
+LOG13="$TMP_DIR/scenario13.log"
+echo "=== [13/13] M4.3 expression-stack anchor across a real call + DeoptimizeALot ==="
+ir_clean
+"$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
+    -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
+    -XX:+YuhuInlineInitializers \
+    -XX:+YuhuScalarReplacement \
+    -XX:+DeoptimizeALot \
+    -Dyuhu.exprAcrossCall=true \
+    -cp . com.example.EscAnalysisTest > "$LOG13" 2>&1
+rc=$?
+if grep -q "shorter than mirror field count" "$LOG13"; then
+    echo "FAIL: duplicate-statepoint-id mirror inflation is back"
+    grep -m1 "shorter than mirror field count" "$LOG13"
+    overall_rc=1
+else
+    pass_fail "expression-stack across call" "$LOG13" $rc || overall_rc=1
+fi
+echo ""
+
+# ===========================================================================
+# M4.3 classifier-guard tripwire (no extra JVM run -- reuses LOG1..LOG13).
 #
 # The M4.3 guard inside classifyAllocation() downgrades a would-be NoEscape
 # allocation to ArgEscape when the anchor reached a frame slot but step 8 has
 # no recorded home for it (`!yuhu.astore_slot` / `!yuhu.astack_slot`, plus
 # operand 1 of `!yuhu.new` for the klass mirror).  Every fixture compiled in
-# scenarios 1..11 DOES have such a home, so the guard must stay dormant here:
+# scenarios 1..13 DOES have such a home, so the guard must stay dormant here:
 # any hit means either a home-stamping regression (the object would be
 # unreconstructable at deopt -- the guard saves us, but the stamp is broken)
 # or a silently lost scalarization opportunity.  Both deserve a loud failure.
@@ -897,7 +1043,8 @@ fi
 
 # The guard must not change any verdict that scenarios 3/5/7 assert on: the
 # NoEscape set is identical to the pre-M4.3 baseline.
-for pair in "localPrim:3" "localViaCtor:5" "localViaHelperCtor:7" "stackOnlyExprStack:11"; do
+for pair in "localPrim:3" "localViaCtor:5" "localViaHelperCtor:7" "stackOnlyExprStack:11" \
+            "twoScalarsAcrossCall:12"; do
     m="${pair%%:*}"; want="${pair##*:}"
     log="$TMP_DIR/scenario${want}.log"
     if [ -f "$log" ] && grep -qE "EscAnalysisTest::${m}[^ ]* +alloc size=.*-> NoEscape" "$log"; then
@@ -910,53 +1057,9 @@ done
 echo ""
 
 # ===========================================================================
-# Scenario 12 (OPT-IN): expression-stack anchor live across a real call.
-#   YUHU_EXPR_ACROSS_CALL=1 ./test_escape_analysis.sh
-#
-# `exprStackAcrossCall` exploits javac's receiver-before-args evaluation: the
-# fresh StackOnlyHolder sits on the *caller's* operand stack while bar() runs,
-# so it is spilled into a frame slot at the safepoint without ever being
-# astore'd -- the shape M4.3 is meant to catch.  Kept behind the switch because
-# the fixture currently trips a PRE-EXISTING recorder assert instead:
-#   yuhuDebugInformationRecorder.cpp:832  "M4.2: stackmap deopt section
-#   shorter than mirror field count"
-# EA step 8 attaches mirror fields per gc.statepoint *instruction*, but
-# attach_mirror_fields keys the side table by statepoint *id*, and this
-# function's RS4GC IR has 14 statepoint calls for only 9 distinct ids (the
-# safepoint-poll helper id is reused on 5 instructions), so mirror_fields
-# reaches 5x the per-record deopt count.  Un-gate once that is fixed; the
-# expectation is then "big-acrossCall" OK plus an M4.3 guard hit below.
-# ===========================================================================
-if [ "${YUHU_EXPR_ACROSS_CALL:-0}" = "1" ]; then
-    LOG12="$TMP_DIR/scenario12.log"
-    echo "=== [12] M4.3 expression-stack-across-call probe (opt-in) ==="
-    ir_clean
-    "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
-        -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
-        -XX:+YuhuInlineInitializers \
-        -XX:+YuhuScalarReplacement \
-        -XX:+DeoptimizeALot \
-        -Dyuhu.exprAcrossCall=true \
-        -cp . com.example.EscAnalysisTest > "$LOG12" 2>&1
-    rc=$?
-    if grep -q "shorter than mirror field count" "$LOG12"; then
-        echo "KNOWN-ISSUE: scenario 12 hits the duplicate-statepoint-id mirror assert"
-        grep -m1 "shorter than mirror field count" "$LOG12"
-    else
-        pass_fail "expression-stack across call" "$LOG12" $rc || overall_rc=1
-        if grep -q "$M43_REASON" "$LOG12"; then
-            echo "PASS: M4.3 guard fires on the homeless operand-stack anchor"
-        else
-            echo "WARN: M4.3 guard did not fire -- fixture shape changed?"
-        fi
-    fi
-    echo ""
-fi
-
-# ===========================================================================
 echo ""
 if [ "$overall_rc" -eq 0 ]; then
-    echo "test_escape_analysis.sh: ALL 11 SCENARIOS PASSED"
+    echo "test_escape_analysis.sh: ALL 13 SCENARIOS PASSED"
 else
     echo "test_escape_analysis.sh: FAILURES DETECTED (rc=$overall_rc)"
 fi

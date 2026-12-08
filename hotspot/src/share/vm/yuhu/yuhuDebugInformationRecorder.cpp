@@ -79,6 +79,8 @@ void YuhuDebugInformationRecorder::init_collections() {
   _edge_entries = new (_arena) GrowableArray<EdgeEntry*>(_arena, 10, 0, (EdgeEntry*)NULL);
   _frame_layout_entries = new (_arena) GrowableArray<FrameLayoutEntry*>(_arena, 10, 0, (FrameLayoutEntry*)NULL);
   _klass_pool = new (_arena) GrowableArray<jobject>(_arena, 4, 0, (jobject)NULL);
+  // M4.3: scope mirror pool, sibling of _klass_pool (see register_scope_mirror).
+  _scope_pool = new (_arena) GrowableArray<YuhuInlineNodeOrMethod*>(_arena, 4, 0, (YuhuInlineNodeOrMethod*)NULL);
 }
 
 // Reset all data for reuse in next compilation.
@@ -360,7 +362,8 @@ DeoptBundle* YuhuDebugInformationRecorder::lookup_deopt_bundle(uint64_t statepoi
 // (leaf_call, unwind_call) or with no scalarized fields reaching them are
 // silently skipped by the caller.  `fields` entries are copied into the
 // arena so EA may reuse its local GrowableArray across candidates.
-void YuhuDebugInformationRecorder::attach_mirror_fields(uint64_t statepoint_id, GrowableArray<MirrorFieldInfo*>* fields) {
+void YuhuDebugInformationRecorder::attach_mirror_fields(uint64_t statepoint_id, int object_index,
+                                                        GrowableArray<MirrorFieldInfo*>* fields) {
     if (fields == NULL || fields->length() == 0) {
         return;
     }
@@ -375,9 +378,60 @@ void YuhuDebugInformationRecorder::attach_mirror_fields(uint64_t statepoint_id, 
     if (bundle->mirror_fields == NULL) {
         bundle->mirror_fields = new (_arena) GrowableArray<MirrorFieldInfo*>(_arena, 4, 0, (MirrorFieldInfo*)NULL);
     }
+
+    // M4.3: one group of descriptors per (site, scalar object), no more.
+    //
+    // EA step 8 iterates every statepoint-tagged instruction of the function
+    // once per candidate, and distinct instructions may share a statepoint id
+    // (LLVM inlining merges builder-assigned ids; observed on
+    // exprStackAcrossCall: 14 gc.statepoint calls over 9 distinct ids, the
+    // safepoint-poll id appearing on 5 instructions).  Both the id-keyed side
+    // table and the per-record Locations array must therefore agree on ONE
+    // group per candidate: appending per instruction made mirror_count a
+    // multiple of the mirror entries of any single record, which tripped
+    //   assert(total_deopt >= mirror_count && ...)
+    // in generate_safepoint_and_describe_scope and, in a product build, would
+    // have shifted mirror_start into the frame-state part of the deopt section
+    // -- i.e. ObjectValue fields read from unrelated Locations.
+    int group_start = -1, group_len = 0;
+    for (int i = 0; i < bundle->mirror_fields->length(); ++i) {
+        if (bundle->mirror_fields->at(i)->object_index == object_index) {
+            if (group_start < 0) {
+                group_start = i;
+            }
+            group_len++;
+        }
+    }
+    if (group_start >= 0) {
+        // Repeat attach for this candidate: it must describe the very same
+        // field list (EA derives FieldList once per candidate, so a difference
+        // means two genuinely different objects collapsed onto one id).
+        assert(group_len == fields->length()
+                   && "duplicate statepoint id recorded differently-sized mirror groups",
+               "mirror group size must match on re-attach");
+        for (int i = 0; i < group_len && i < fields->length(); ++i) {
+            const MirrorFieldInfo* have = bundle->mirror_fields->at(group_start + i);
+            const MirrorFieldInfo* want = fields->at(i);
+            assert(have->field_offset == want->field_offset
+                       && have->basic_type == want->basic_type
+                       && "duplicate statepoint id recorded different mirror fields",
+                   "mirror field descriptors must match on re-attach");
+        }
+        (void) group_start;
+        return;
+    }
+
     for (int i = 0; i < fields->length(); ++i) {
         MirrorFieldInfo* src = fields->at(i);
-        bundle->mirror_fields->append(new (_arena) MirrorFieldInfo(src->object_index, src->field_offset, src->basic_type));
+        assert(src->object_index == object_index
+                   && "mirror field list mixes object indices",
+               "attach_mirror_fields takes one candidate's fields at a time");
+        // Groups stay contiguous and in EA's candidate order, which is also the
+        // order appendDeoptBundle emitted the values in, so the position inside
+        // the flat slice is simply the current tail.
+        bundle->mirror_fields->append(new (_arena) MirrorFieldInfo(object_index, src->field_offset,
+                                                                  src->basic_type,
+                                                                  bundle->mirror_fields->length()));
     }
 }
 
@@ -402,52 +456,168 @@ jobject YuhuDebugInformationRecorder::lookup_klass_mirror(int pool_idx) {
     return _klass_pool->at(pool_idx);
 }
 
-// M4.2: stamp the anchor instruction with `!yuhu.astore_slot = i32 N`.
-// LLVM's Instruction::clone() copies the entire metadata list, so passes
-// that CLONE the anchor (AlwaysInliner for inlined-internal allocs, the
-// unroller, LoopRotate's block duplication) carry the slot index forward
-// automatically.  RAUW-replaced anchors drop the metadata; EA then simply
-// never sees them and skips the candidate, which is the safe-fallback.
-void YuhuDebugInformationRecorder::record_anchor_slot(void* anchor_value, int slot_index) {
+// M4.3: scope pool.  Same clone-survival rationale as the klass pool: only a
+// small integer can travel inside instruction metadata, and the scope of an
+// anchor's frame home is needed much later, when the inline chain is walked.
+// Dedup on the wrapper pointer so repeated stamps of one scope share an index;
+// describe-time matching deliberately does NOT rely on wrapper identity (two
+// YuhuInlineNodeOrMethod wrappers can name the same tree node), it goes through
+// yuhu_scope_key() below.
+int YuhuDebugInformationRecorder::register_scope_mirror(YuhuInlineNodeOrMethod* scope) {
+    if (scope == NULL) return -1;
+    for (int i = 0; i < _scope_pool->length(); ++i) {
+        if (_scope_pool->at(i) == scope) return i;
+    }
+    _scope_pool->append(scope);
+    return _scope_pool->length() - 1;
+}
+
+YuhuInlineNodeOrMethod* YuhuDebugInformationRecorder::lookup_scope_mirror(int pool_idx) {
+    if (_scope_pool == NULL || pool_idx < 0 || pool_idx >= _scope_pool->length()) {
+        return NULL;
+    }
+    return _scope_pool->at(pool_idx);
+}
+
+// M4.3: the identity of a scope as it can be compared across the recorder's
+// two views.  A Path-B inlinee gets a fresh YuhuInlineNodeOrMethod wrapper per
+// function (see YuhuFunction::build_inlinee) but always around the SAME
+// YuhuInlineNode of the inline tree, and the inline chain is built from those
+// tree nodes; the top-level/Path-A shapes wrap a bare ciMethod.  Reduce both
+// to the underlying tree node / method pointer.
+static void* yuhu_scope_key(YuhuInlineNodeOrMethod* node) {
+    if (node == NULL) return NULL;
+    return node->is_inline_node()
+               ? (void*)node->as_inline_node()
+               : (void*)node->as_method();
+}
+
+// M4.3: append one (i32 slot, i32 scope-pool index) pair to an anchor's home
+// tag.  The tag is a flat pair LIST because a scalar-replaced anchor can have
+// several frame homes -- `astore` in the outer method AND the receiver or an
+// argument of an inlined callee -- and EA step 6 nullifies every one of those
+// spill stores, so describe_scope must graft the ObjectValue onto all of them.
+// Re-stamping an existing pair is a no-op: the same bytecode `astore` can be
+// replayed by unrolling / block duplication, and the list must not grow.
+static void append_anchor_home(llvm::Instruction* inst, const char* tag,
+                               int slot_index, int scope_index) {
+    llvm::LLVMContext &ctx = inst->getContext();
+    llvm::SmallVector<llvm::Metadata *, 8> ops;
+    if (llvm::MDNode *old = inst->getMetadata(tag)) {
+        for (unsigned i = 0; i < old->getNumOperands(); ++i) {
+            llvm::Metadata *op = old->getOperand(i);
+            if (op == NULL) return;  // stale/unresolved node: do not extend
+            ops.push_back(op);
+        }
+        for (unsigned i = 0; i + 1 < ops.size(); i += 2) {
+            auto *ca = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(ops[i]);
+            auto *cb = llvm::dyn_cast_or_null<llvm::ConstantAsMetadata>(ops[i + 1]);
+            if (ca == nullptr || cb == nullptr) continue;
+            auto *sa = llvm::dyn_cast<llvm::ConstantInt>(ca->getValue());
+            auto *sb = llvm::dyn_cast<llvm::ConstantInt>(cb->getValue());
+            if (sa == NULL || sb == NULL) continue;
+            if ((int)sa->getSExtValue() == slot_index
+                && (int)sb->getSExtValue() == scope_index) {
+                return;  // this home is already recorded
+            }
+        }
+    }
+    ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
+        llvm::Type::getInt32Ty(ctx), slot_index)));
+    ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
+        llvm::Type::getInt32Ty(ctx), scope_index)));
+    inst->setMetadata(tag, llvm::MDNode::get(ctx, ops));
+}
+
+// M4.2: stamp the anchor instruction's `!yuhu.astore_slot` metadata so that
+// LLVM's Instruction::clone() carries the slot index across AlwaysInliner and
+// friends that CLONE the anchor (inlined-internal allocs, the unroller,
+// LoopRotate's block duplication).  RAUW-replaced anchors drop the metadata;
+// EA then simply never sees them and skips the candidate, which is the safe
+// fallback.
+//
+// M4.3: the tag now holds (slot, scope) PAIRS -- see append_anchor_home -- and
+// `scope` is the block's own YuhuInlineNodeOrMethod, i.e. the scope whose
+// locals band slot_index indexes into.
+void YuhuDebugInformationRecorder::record_anchor_slot(void* anchor_value, int slot_index,
+                                                      YuhuInlineNodeOrMethod* scope) {
     if (anchor_value == NULL) return;
     llvm::Instruction *inst = llvm::dyn_cast<llvm::Instruction>((llvm::Value*)anchor_value);
     if (inst == NULL) return;
     if (inst->getMetadata("yuhu.new") == NULL) return;
-    llvm::LLVMContext &ctx = inst->getContext();
-    llvm::SmallVector<llvm::Metadata *, 1> ops;
-    ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
-        llvm::Type::getInt32Ty(ctx), slot_index)));
-    inst->setMetadata("yuhu.astore_slot", llvm::MDNode::get(ctx, ops));
+    append_anchor_home(inst, "yuhu.astore_slot", slot_index,
+                       register_scope_mirror(scope));
 }
 
 // M4.2 (scenario 11): parallel to record_anchor_slot but writes the
-// `!yuhu.astack_slot` tag.  Called from YuhuInlineBlock's constructor when an
-// anchor is passed as an argument (or receiver) to a Java-inlined callee.  That
-// path bypasses YuhuBlock::set_local, so without this stamp EA step 8 would
-// see slot_index=-1 for the anchor and skip attach_scalar_object, leaving the
-// inlinee's receiver slot null after deopt (NPE on the first field access).
-void YuhuDebugInformationRecorder::record_anchor_stack_slot(void* anchor_value, int slot_index) {
+// `!yuhu.astack_slot` tag.  Called when an anchor is bound as an argument (or
+// receiver) of an inlined callee.  That path bypasses YuhuBlock::set_local, so
+// without this stamp EA step 8 would see no binding for the anchor and skip
+// attach_scalar_object, leaving the inlinee's receiver slot null after deopt
+// (NPE on the first field access).
+//
+// M4.3: `scope` is the CALLEE's node because slot_index is the callee's local
+// index, and EA no longer prefers astore over astack: both homes are recorded
+// and both get the ObjectValue grafted, because step 6 nullified both spills.
+void YuhuDebugInformationRecorder::record_anchor_stack_slot(void* anchor_value, int slot_index,
+                                                            YuhuInlineNodeOrMethod* scope) {
     if (anchor_value == NULL) return;
     llvm::Instruction *inst = llvm::dyn_cast<llvm::Instruction>((llvm::Value*)anchor_value);
     if (inst == NULL) return;
     if (inst->getMetadata("yuhu.new") == NULL) return;
-    llvm::LLVMContext &ctx = inst->getContext();
-    llvm::SmallVector<llvm::Metadata *, 1> ops;
-    ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
-        llvm::Type::getInt32Ty(ctx), slot_index)));
-    inst->setMetadata("yuhu.astack_slot", llvm::MDNode::get(ctx, ops));
+    append_anchor_home(inst, "yuhu.astack_slot", slot_index,
+                       register_scope_mirror(scope));
 }
 
 // M4.1: attach ScalarObjectInfo to the DeoptBundle at statepoint_id.
+//
+// M4.3: idempotent per object_index for the same reason as attach_mirror_fields
+// (several llvm::CallInsts can share one statepoint id, and EA visits each of
+// them per candidate).  Without the guard, a bundle collected two ScalarObjectInfo
+// entries for ONE object and describe_scope appended two ObjectValues for it,
+// doubling the pool and mis-mapping the slot -> ObjectValue substitution.
 void YuhuDebugInformationRecorder::attach_scalar_object(uint64_t statepoint_id, int object_index,
                                                         jobject klass_mirror, int slot_index,
-                                                        uint8_t slot_kind) {
+                                                        uint8_t slot_kind,
+                                                        GrowableArray<ScalarSlotBinding*>* bindings) {
     DeoptBundle* bundle = lookup_deopt_bundle(statepoint_id);
     if (bundle == NULL) return;
     if (bundle->scalar_objects == NULL) {
         bundle->scalar_objects = new (_arena) GrowableArray<ScalarObjectInfo*>(_arena, 2, 0, (ScalarObjectInfo*)NULL);
     }
-    bundle->scalar_objects->append(new (_arena) ScalarObjectInfo(object_index, klass_mirror, slot_index, slot_kind));
+    GrowableArray<ScalarSlotBinding*>* copied = NULL;
+    if (bindings != NULL && bindings->length() > 0) {
+        copied = new (_arena) GrowableArray<ScalarSlotBinding*>(_arena, bindings->length(), 0,
+                                                                (ScalarSlotBinding*)NULL);
+        for (int i = 0; i < bindings->length(); ++i) {
+            ScalarSlotBinding* b = bindings->at(i);
+            copied->append(new (_arena) ScalarSlotBinding(b->slot_index, b->slot_kind,
+                                                          b->scope_index));
+        }
+    }
+    for (int i = 0; i < bundle->scalar_objects->length(); ++i) {
+        ScalarObjectInfo* have = bundle->scalar_objects->at(i);
+        if (have->object_index != object_index) continue;
+        bool same_bindings = (have->bindings == NULL && copied == NULL)
+                             || (have->bindings != NULL && copied != NULL
+                                 && have->bindings->length() == copied->length());
+        if (same_bindings && have->bindings != NULL) {
+            for (int b = 0; b < copied->length() && same_bindings; ++b) {
+                same_bindings = have->bindings->at(b)->slot_index == copied->at(b)->slot_index
+                                && have->bindings->at(b)->slot_kind == copied->at(b)->slot_kind
+                                && have->bindings->at(b)->scope_index == copied->at(b)->scope_index;
+            }
+        }
+        assert(have->klass_mirror == klass_mirror
+                   && have->slot_index == slot_index
+                   && have->slot_kind == slot_kind
+                   && same_bindings
+                   && "duplicate statepoint id recorded a different scalar object",
+               "scalar object re-attach must be identical");
+        return;
+    }
+    bundle->scalar_objects->append(new (_arena) ScalarObjectInfo(object_index, klass_mirror,
+                                                                slot_index, slot_kind, copied));
 }
 
 void YuhuDebugInformationRecorder::register_global_var(uint64_t unique_id, GlobalVarType global_var_type, uint64_t target_value, jobject jobj) {
@@ -932,6 +1102,59 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                 frame_holder_chain_list.append(new CallSiteDeoptBundleFrameHolder(call_site_entry, node_deopt_bundle, get_topmost_frame_entry()));
             }
 
+            // M4.3: resolve every frame home of every scalar-replaced object to
+            // a chain index BEFORE the two passes below, so the oopmap claim skip
+            // and the describe_scope locals substitution agree on which SCOPE owns
+            // which slot.  M4.2 stamped every binding with chain[0] and only ever
+            // consulted chain[0], so a caller-scope `astore` home was never grafted
+            // once the statepoint moved inside a Path-B inlinee (the nullified slot
+            // was read back as a null receiver -> NPE on the first field access).
+            //
+            // One ScalarHomeEntry per (object, home): the object it belongs to,
+            // the chain index of the owning frame, the locals slot inside that
+            // frame's bundle, and how the anchor got bound there (a Stack-kinded
+            // home cannot be grafted yet).
+            GrowableArray<ScalarHomeEntry*> homes;
+            if (this_bundle != NULL && this_bundle->scalar_objects != NULL) {
+                for (int si = 0; si < this_bundle->scalar_objects->length(); ++si) {
+                    ScalarObjectInfo* so = this_bundle->scalar_objects->at(si);
+                    if (so->bindings == NULL) continue;
+                    for (int bi = 0; bi < so->bindings->length(); ++bi) {
+                        ScalarSlotBinding* b = so->bindings->at(bi);
+                        YuhuInlineNodeOrMethod* owner = lookup_scope_mirror(b->scope_index);
+                        int owner_chain = -1;
+                        if (owner == NULL) {
+                            // No scope recorded (metadata written before the pair list,
+                            // or a stamp site that had no node): keep the M4.2 fallback.
+                            owner_chain = 0;
+                        } else {
+                            void* owner_key = yuhu_scope_key(owner);
+                            for (int c = 0; c < frame_holder_chain_list.length(); ++c) {
+                                FrameLayoutEntry* cfe = frame_holder_chain_list.at(c)->frame_layout_entry;
+                                if (cfe == NULL) continue;
+                                if (yuhu_scope_key(cfe->inline_node_or_method) != owner_key) continue;
+                                owner_chain = c;
+                                break;
+                            }
+                        }
+                        if (owner_chain < 0) {
+                            // The owning scope is not part of THIS site's frame chain
+                            // (typically the callee's <init>, which has already returned,
+                            // or a sibling inlinee).  Nothing to graft and nothing to
+                            // suppress: the nullified word is not described here at all.
+                            if (YuhuTraceOffset && YuhuStackMapFile != NULL) {
+                                YUHU_STACK_MAP_LOG("[StackMap] statepoint=%llu drop scalar home object=%d slot=%d kind=%d (scope not in chain)",
+                                                   (unsigned long long)call_site_entry->statepoint_id,
+                                                   so->object_index, b->slot_index, (int)b->slot_kind);
+                            }
+                            continue;
+                        }
+                        homes.append(new ScalarHomeEntry(so->object_index, owner_chain,
+                                                         b->slot_index, b->slot_kind));
+                    }
+                }
+            }
+
             // second, process deopt bundle
             // Iterate from parent to child to collect oop map
             for (int m = frame_holder_chain_list.length() - 1; m >= 0; --m) {
@@ -956,40 +1179,38 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                                 // slots — the frame slot is nullified by EA step 6, so
                                 // claiming it would present a null/narrow-klass-zero to GC.
                                 //
-                                // M4.2 hardening: consume ONLY the innermost bundle's
-                                // entries, and only while describing that same scope
-                                // (m == 0).  slot_index is an index into the locals array
-                                // of the scope that owns the binding, and the mirror
-                                // Locations sliced from this record belong to chain[0]
-                                // alone.  Reading chain[m]->scalar_objects for an ancestor
-                                // scope (m > 0) suppressed the oopmap claim of an
+                                // M4.2 hardening / M4.3 scope resolution: consult the
+                                // per-home list built above, which pairs the slot index
+                                // with the CHAIN INDEX that owns it.  Matching on the
+                                // slot number alone suppressed the oopmap claim of an
                                 // unrelated ancestor local that merely happens to share
-                                // the slot number -- dropping a live GC root, which
-                                // surfaces far away as a stale oop rather than here.  Both
-                                // ScalarSlotKind_Local and ScalarSlotKind_InlineeArg index
-                                // a locals array, so the kind is not a discriminator for
-                                // this check; the scope is.  Deferred: an entry stamped
-                                // Local by an outer-scope `astore` still carries scope 0,
-                                // which needs a real scope tag threaded through
-                                // !yuhu.astore_slot (see the M4.2 partition comment
-                                // further below).
-                                if (m == 0 && this_bundle != NULL
-                                    && this_bundle->scalar_objects != NULL) {
+                                // the index -- dropping a live GC root, which surfaces
+                                // far away as a stale oop rather than here.  A Stack-
+                                // kinded home addresses the expression stack, not the
+                                // locals band iterated here, so it must never suppress
+                                // an oopmap claim.
+                                {
                                     bool is_scalar = false;
-                                    for (int si = 0;
-                                         si < this_bundle->scalar_objects->length(); ++si) {
-                                        ScalarObjectInfo* so = this_bundle->scalar_objects->at(si);
-                                        // A Stack-kinded index addresses the expression
-                                        // stack, not the locals array iterated here, so it
-                                        // must never suppress an oopmap claim.
-                                        if (so->slot_kind == ScalarSlotKind_Stack)
+                                    for (int hi = 0; hi < homes.length(); ++hi) {
+                                        ScalarHomeEntry* home = homes.at(hi);
+                                        if (home->slot_kind == (uint8_t)ScalarSlotKind_Stack)
                                             continue;
-                                        if (so->slot_index == j) {
+                                        if (home->chain_index == m && home->slot_index == j) {
                                             is_scalar = true;
                                             break;
                                         }
                                     }
-                                    if (is_scalar) break;
+                                    if (is_scalar) {
+                                        // Skip ONLY this slot.  The loop walks the
+                                        // locals band in increasing index, so the
+                                        // original `break` also abandoned the
+                                        // oopmap claim of every higher-numbered
+                                        // local: with two scalarized objects the
+                                        // first hit silently dropped the second
+                                        // one's slot AND every live oop above it
+                                        // (a lost GC root, not a lost deopt value).
+                                        continue;
+                                    }
                                 }
                                 oopmap->set_oop(YuhuStack::slot2reg(local_offset_in_bytes >> LogBytesPerWord));
                                 break;
@@ -1053,12 +1274,10 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
             // calls INSIDE the inlinee — not the caller's invoke-of-inlinee.
             // Reading chain[length-1] ("top_bundle") was correct only when the
             // chain length was 1 (no inline).  For multi-level chains we must
-            // read chain[0]'s bundle.  The scalar_slot_indices stay flat here
-            // but we tag each entry with its owning scope (m) so the
+            // read chain[0]'s bundle.  The substitutions stay flat here but each
+            // entry carries its owning scope (chain index) so the
             // describe_scope substitution loop can skip cross-scope hits.
-            GrowableArray<int> scalar_slot_indices;
-            GrowableArray<ScopeValue*> scalar_slot_values;
-            GrowableArray<int> scalar_slot_scopes;   // parallel chain index
+            GrowableArray<ScalarSlotSubstitution*> substitutions;
 
             // Reuse the `this_bundle` from line 798 above: it was resolved
             // from `call_site_entry->statepoint_id`, which is chain[0]'s
@@ -1070,19 +1289,66 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
             if (this_bundle->scalar_objects != NULL && this_bundle->scalar_objects->length() > 0
                 && this_bundle->mirror_fields != NULL) {
                 objs = new GrowableArray<ScopeValue*>();
+                // M4.3: mirror_fields holds one contiguous group per scalarized
+                // object, in EA's candidate order, and each entry carries its own
+                // position in that flat slice.  Resolve a candidate's group by
+                // object_index and take the Location from `mirror_start +
+                // bundle_pos` instead of the scan index, so a second object can
+                // never read the first object's slots by positional accident.
+                GrowableArray<MirrorFieldInfo*>* mirrors = this_bundle->mirror_fields;
+#ifdef ASSERT
+                // M4.3 tiling check: the slice must be a run of contiguous
+                // per-object groups whose recorded positions cover [0, M) with no
+                // hole and no interleaving.  A hole or an interleaved group means
+                // EA attached its operand bundle to some but not all of the
+                // instructions carrying this statepoint id, i.e. the mirror_start
+                // partition would be reading the wrong Locations.
+                {
+                    GrowableArray<int> seen_objects;
+                    int cur_object = -1;
+                    for (int fi = 0; fi < mirrors->length(); ++fi) {
+                        MirrorFieldInfo* mf = mirrors->at(fi);
+                        assert(mf->bundle_pos == fi
+                                   && "mirror entries must tile the slice in append order",
+                               "mirror_fields position mismatch");
+                        if (mf->object_index != cur_object) {
+                            for (int s = 0; s < seen_objects.length(); ++s) {
+                                assert(seen_objects.at(s) != mf->object_index
+                                           && "one object's mirror entries must be contiguous",
+                                       "interleaved mirror groups");
+                            }
+                            seen_objects.append(mf->object_index);
+                            cur_object = mf->object_index;
+                        }
+                    }
+                }
+#endif
+                if (YuhuTraceOffset && YuhuStackMapFile != NULL) {
+                    // Observable multi-object state: how many objects share this
+                    // site and how wide the mirror slice is.  The regression
+                    // scenario greps this line for groups > 1.
+                    YUHU_STACK_MAP_LOG("[StackMap] statepoint=%llu scalar_objects=%d mirror_fields=%d mirror_start=%d total_deopt=%d",
+                                       (unsigned long long)call_site_entry->statepoint_id,
+                                       this_bundle->scalar_objects->length(),
+                                       mirrors->length(), mirror_start, total_deopt);
+                }
                 for (int si = 0; si < this_bundle->scalar_objects->length(); ++si) {
                     ScalarObjectInfo* so = this_bundle->scalar_objects->at(si);
                     if (so->klass_mirror == NULL) continue;
                     ObjectValue* ov = new ObjectValue(so->object_index,
                         new ConstantOopWriteValue(so->klass_mirror));
-                    // Walk mirror_fields in bundle-attach order, selecting this
-                    // candidate's fields.  `fi` indexes the bundle's M-element
-                    // mirror tail; the corresponding stackmap Location is at
-                    // `mirror_start + fi` inside the deopt section.
-                    for (int fi = 0; fi < this_bundle->mirror_fields->length(); ++fi) {
-                        MirrorFieldInfo* mf = this_bundle->mirror_fields->at(fi);
+                    int group_size = 0;
+                    for (int fi = 0; fi < mirrors->length(); ++fi) {
+                        MirrorFieldInfo* mf = mirrors->at(fi);
                         if (mf->object_index != so->object_index) continue;
-                        int loc_idx = mirror_start + fi;
+                        ++group_size;
+                        assert(mf->bundle_pos == fi
+                                   && "mirror group index must equal its recorded bundle position",
+                               "mirror_fields was reordered or partially attached");
+                        int loc_idx = mirror_start + mf->bundle_pos;
+                        assert(loc_idx >= 0 && loc_idx < stack_map_entry->locations->length()
+                                   && "mirror field has no stackmap Location",
+                               "deopt section shorter than the recorded mirror groups");
                         if (loc_idx < 0 || loc_idx >= stack_map_entry->locations->length()) break;
                         StackMapLocation* sml = stack_map_entry->locations->at(loc_idx);
                         uint8_t bt = mf->basic_type;
@@ -1128,26 +1394,39 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                             ov->field_values()->append(new LocationValue(invalid_location));
                         }
                     }
+                    // An ObjectValue with no field at all would be materialized
+                    // by realloc_objects as an object with default fields rather
+                    // than failing, so refuse loudly in debug builds.
+                    assert(group_size > 0
+                               && "scalar object recorded at this site owns no mirror field",
+                           "missing mirror group for a scalarized object");
                     objs->append(ov);
-                    // Build slot→ObjectValue map for the locals array below.
-                    // M4.2 (scenario 11): also record the owning scope so the
-                    // substitution loop can filter cross-scope slot-index hits.
+                    // Build (scope, slot)→ObjectValue entries for the locals
+                    // arrays below.  M4.3: one entry per RESOLVED home of this
+                    // candidate (see the `homes` list built with the inline chain),
+                    // not one per candidate: EA step 6 rewrote EVERY spill of the
+                    // anchor to null, so each surviving home needs the ObjectValue
+                    // grafted back, and each entry now carries its real chain index
+                    // instead of the hardcoded 0 that made a caller-scope `astore`
+                    // invisible whenever the statepoint sat inside a Path-B inlinee.
                     //
-                    // Only Local and InlineeArg bindings exist today, and both
-                    // index a scope's locals array, which is the only array the
-                    // substitution loop below walks.  ScalarSlotKind_Stack would
-                    // need a matching branch in the expression_stacks loops (both
-                    // here and in the oopmap pass); until that exists, drop the
-                    // substitution rather than graft an ObjectValue onto an
-                    // expression-stack slot, and fail loudly in debug builds.
-                    if (so->slot_index >= 0) {
-                        assert(so->slot_kind != ScalarSlotKind_Stack,
-                               "expression-stack scalar binding not yet reconstructable");
-                        if (so->slot_kind != ScalarSlotKind_Stack) {
-                            scalar_slot_indices.append(so->slot_index);
-                            scalar_slot_values.append(ov);
-                            scalar_slot_scopes.append(0);  // pool built from chain[0]
+                    // Only Local and InlineeArg bindings index a scope's locals
+                    // array, which is the only array the substitution loop below
+                    // walks.  ScalarSlotKind_Stack would need a matching branch in
+                    // the expression_stacks loops (both here and in the oopmap
+                    // pass); until that exists, drop the substitution rather than
+                    // graft an ObjectValue onto an expression-stack slot, and fail
+                    // loudly in debug builds.
+                    for (int hi = 0; hi < homes.length(); ++hi) {
+                        ScalarHomeEntry* home = homes.at(hi);
+                        if (home->object_index != so->object_index) continue;
+                        if (home->slot_kind == (uint8_t)ScalarSlotKind_Stack) {
+                            assert(so->slot_kind != ScalarSlotKind_Stack,
+                                   "expression-stack scalar binding not yet reconstructable");
+                            continue;
                         }
+                        substitutions.append(new ScalarSlotSubstitution(home->slot_index,
+                                                                       home->chain_index, ov));
                     }
                 }
                 real_recorder->dump_object_pool(objs);
@@ -1185,10 +1464,11 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                                 // collision across scopes would silently graft a foreign
                                 // ObjectValue into a caller's local.
                                 ScopeValue* scopeValue = NULL;
-                                for (int ssi = 0; ssi < scalar_slot_indices.length(); ++ssi) {
-                                    if (scalar_slot_scopes.at(ssi) != m) continue;
-                                    if (scalar_slot_indices.at(ssi) == j) {
-                                        scopeValue = scalar_slot_values.at(ssi);
+                                for (int ssi = 0; ssi < substitutions.length(); ++ssi) {
+                                    ScalarSlotSubstitution* sub = substitutions.at(ssi);
+                                    if (sub->chain_index != m) continue;
+                                    if (sub->slot_index == j) {
+                                        scopeValue = sub->value;
                                         break;
                                     }
                                 }

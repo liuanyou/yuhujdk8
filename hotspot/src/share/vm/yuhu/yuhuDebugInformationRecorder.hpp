@@ -82,9 +82,17 @@ public:
     int object_index;   // index into the per-compile scalar-replaced object list
     int field_offset;   // byte offset of the field inside the object (>= header size)
     uint8_t basic_type; // JVM BasicType of the field value
+    // M4.3: position of this field's value inside the site's mirror slice, i.e.
+    // the entry this descriptor was appended at in DeoptBundle::mirror_fields.
+    // The stackmap Location is then Locations[mirror_start + bundle_pos].
+    // Storing it (rather than re-deriving it from the loop index) lets the
+    // consumer verify that one group per scalar object covers the slice exactly,
+    // so a second scalarized object cannot silently borrow the first one's
+    // Locations.
+    int bundle_pos;
 
-    MirrorFieldInfo(int obj_idx, int off, uint8_t bt)
-        : object_index(obj_idx), field_offset(off), basic_type(bt) {}
+    MirrorFieldInfo(int obj_idx, int off, uint8_t bt, int pos = -1)
+        : object_index(obj_idx), field_offset(off), basic_type(bt), bundle_pos(pos) {}
 };
 
 // M4.1: per-candidate metadata needed to construct ObjectValue in describe_scope.
@@ -109,16 +117,80 @@ enum ScalarSlotKind : uint8_t {
     ScalarSlotKind_Stack       = 2,
 };
 
+// M4.3: one frame *home* of a scalar-replaced object.  EA step 6 rewrites
+// EVERY spill store of the anchor to null, so describe_scope must graft the
+// ObjectValue onto every scope/slot pair the anchor was bound to, otherwise
+// the reconstructed interpreter frame reads a null receiver or a null local
+// (observed as an NPE at the first field access after a deopt).  An anchor
+// routinely has more than one home: `h = new H(); ... k.compute(h)` stores it
+// both through the bytecode `astore` (Local) and as the callee's receiver
+// (InlineeArg).
+//
+// `scope_index` is an index into the recorder's per-compile scope pool (see
+// register_scope_mirror) holding the YuhuInlineNodeOrMethod of the scope whose
+// locals band contains slot_index.  It lets generate_safepoint_and_describe_scope
+// resolve the chain index instead of assuming chain[0]: a caller-scope local
+// grafted onto the innermost inlinee's band (or missed entirely) silently keeps
+// the nullified slot.
+class ScalarSlotBinding : public ResourceObj {
+public:
+    int slot_index;    // local slot index inside the owning scope's locals band
+    uint8_t slot_kind; // ScalarSlotKind: how the anchor got bound
+    int scope_index;   // index into _scope_pool; -1 = scope unknown at record time
+
+    ScalarSlotBinding(int slot, uint8_t kind, int scope)
+        : slot_index(slot), slot_kind(kind), scope_index(scope) {}
+};
+
 class ScalarObjectInfo : public ResourceObj {
 public:
     int object_index;      // matches MirrorFieldInfo::object_index
     jobject klass_mirror;  // java mirror (for ConstantOopWriteValue)
-    int slot_index;        // JVM local slot index; -1 = unresolved
+    // Primary home (first binding), kept so the trace/legacy readers do not
+    // need to walk the list; -1 = unresolved.
+    int slot_index;        // JVM local slot index
     uint8_t slot_kind;     // ScalarSlotKind value: how the slot was bound
+    // M4.3: every home of the anchor, primary first.  Never NULL once a home
+    // was resolved (an empty list means "no reconstructable home").
+    GrowableArray<ScalarSlotBinding*>* bindings;
 
-    ScalarObjectInfo(int idx, jobject mirror, int slot, uint8_t kind)
+    ScalarObjectInfo(int idx, jobject mirror, int slot, uint8_t kind,
+                     GrowableArray<ScalarSlotBinding*>* bs = NULL)
         : object_index(idx), klass_mirror(mirror), slot_index(slot),
-          slot_kind(kind) {}
+          slot_kind(kind), bindings(bs) {}
+};
+
+// M4.3: a ScalarSlotBinding after its scope-pool index has been resolved against
+// ONE statepoint's inline chain, i.e. the pair (which frame of the chain, which
+// locals slot of that frame) whose word EA step 6 nullified.  Both consumers in
+// generate_safepoint_and_describe_scope -- the oopmap GC-root claim skip and the
+// describe_scope locals substitution -- need the object, the chain index, the
+// slot and the binding kind together, so they travel as one entry instead of the
+// four parallel arrays M4.2 had to keep index-synced by hand.
+class ScalarHomeEntry : public ResourceObj {
+public:
+    int object_index;  // ScalarObjectInfo::object_index this home belongs to
+    int chain_index;   // index into the site's frame_holder_chain_list
+    int slot_index;    // locals index inside that scope's deopt bundle
+    uint8_t slot_kind; // ScalarSlotKind; Stack homes cannot be grafted yet
+
+    ScalarHomeEntry(int obj_idx, int chain, int slot, uint8_t kind)
+        : object_index(obj_idx), chain_index(chain), slot_index(slot), slot_kind(kind) {}
+};
+
+// M4.3: one (chain scope, locals slot) -> reconstructed value entry, consumed by
+// the describe_scope locals loop.  A scalarized object with several homes yields
+// several entries sharing one ObjectValue; each entry carries its own chain
+// index so a slot-number collision across scopes cannot graft a foreign
+// ObjectValue into an unrelated local.
+class ScalarSlotSubstitution : public ResourceObj {
+public:
+    int slot_index;     // locals index inside the scope's deopt bundle
+    int chain_index;    // index into the site's frame_holder_chain_list
+    ScopeValue* value;  // the candidate's ObjectValue (non-owning, shared)
+
+    ScalarSlotSubstitution(int slot, int chain, ScopeValue* v)
+        : slot_index(slot), chain_index(chain), value(v) {}
 };
 
 class DeoptBundle : public ResourceObj {
@@ -265,6 +337,14 @@ private:
   // Value*-keyed registry to invalidate.  RAUW-replaced anchors lose their
   // metadata and are simply not seen by EA, which is the safe-fallback case.
   GrowableArray<jobject>* _klass_pool;
+
+  // M4.3: per-compile scope pool, the sibling of _klass_pool.  Holds the
+  // YuhuInlineNodeOrMethod of the scope that owns an anchor's frame home; the
+  // small integer index is encoded as the second operand of each
+  // `!yuhu.astore_slot` / `!yuhu.astack_slot` pair so it survives LLVM cloning
+  // exactly like the klass mirror index does.  Compared again at describe time
+  // against the inline chain's frame layout entries.
+  GrowableArray<YuhuInlineNodeOrMethod*>* _scope_pool;
 
   int _total_frame_size_in_bytes = -1; // extracted from machine code's prologue
   int _num_of_prologue_registers = -1; // extracted from machine code's prologue
@@ -508,7 +588,21 @@ public:
   // no DeoptBundle (leaf_call / unwind_call sites carry no bundle) or if the
   // fields list is empty.  `fields` entries are copied into the arena so the
   // caller may reuse its local GrowableArray across candidates.
-  void attach_mirror_fields(uint64_t statepoint_id, GrowableArray<MirrorFieldInfo*>* fields);
+  //
+  // M4.3 (multiple scalarized objects): `object_index` is the candidate id EA
+  // used when emitting the loads, and it must come from the caller rather than
+  // from the entries themselves, because the attach is IDEMPOTENT per
+  // (site, object_index).  EA walks every statepoint-tagged instruction in the
+  // function for every candidate, and several distinct instructions can share
+  // one statepoint id (LLVM inlining merges builder-assigned ids), so the same
+  // candidate reaches the same bundle more than once.  The operand bundle of
+  // each instruction still carries the candidate's M values exactly once, so
+  // recording them once keeps bundle->mirror_fields.length() equal to the
+  // mirror entries of any colliding stackmap record -- which is precisely what
+  // the Locations[2] partition in generate_safepoint_and_describe_scope relies
+  // on.  A repeat call whose descriptors differ from the recorded group asserts.
+  void attach_mirror_fields(uint64_t statepoint_id, int object_index,
+                            GrowableArray<MirrorFieldInfo*>* fields);
 
   // M4.1: return the DeoptBundle for `statepoint_id`, or NULL if none was
   // recorded.  Used by EA to test whether a call site participates in deopt
@@ -525,11 +619,20 @@ public:
   // `pool_idx` is out of range (defensive: EA skips ObjectValue build then).
   jobject lookup_klass_mirror(int pool_idx);
   
+  // M4.3: append/lookup a scope in the per-compile scope pool.  Duplicates are
+  // folded so the same YuhuInlineNodeOrMethod always yields the same index.
+  int register_scope_mirror(YuhuInlineNodeOrMethod* scope);
+  YuhuInlineNodeOrMethod* lookup_scope_mirror(int pool_idx);
+
   // M4.2: stamp the anchor instruction's `!yuhu.astore_slot` metadata so that
   // LLVM's Instruction::clone() carries it across AlwaysInliner / LoopUnroll
   // / LoopRotate.  No-op if `anchor_value` is not an llvm::Instruction or
   // lacks the `!yuhu.new` tag (i.e. not a scalar-replacement candidate).
-  void record_anchor_slot(void* anchor_value, int slot_index);
+  //
+  // M4.3: the tag is a growing list of (i32 slot, i32 scope-pool index) pairs
+  // rather than a single slot, and `scope` is the YuhuInlineNodeOrMethod of the
+  // block executing the store.  Re-stamping the same pair is a no-op.
+  void record_anchor_slot(void* anchor_value, int slot_index, YuhuInlineNodeOrMethod* scope);
 
   // M4.2 (scenario 11): stamp `!yuhu.astack_slot` on an anchor that reaches
   // an inlinee's entry_state()->set_local without a bytecode `astore`.  This
@@ -538,15 +641,25 @@ public:
   // from !yuhu.astore_slot so an anchor that is also `astore`'d in the outer
   // method retains both, and EA can prefer the outer-store kind.  Same LLVM
   // clone-preservation properties as record_anchor_slot.
-  void record_anchor_stack_slot(void* anchor_value, int slot_index);
+  //
+  // M4.3: `scope` must be the CALLEE's node (slot_index is the inlinee's local
+  // index), and EA now records BOTH tags' homes instead of preferring one.
+  void record_anchor_stack_slot(void* anchor_value, int slot_index, YuhuInlineNodeOrMethod* scope);
 
   // M4.1: Attach a ScalarObjectInfo (candidate klass + slot) to the DeoptBundle
   // at `statepoint_id`.  Called from EA step 8 after attach_mirror_fields.
   // `slot_kind` records whether the binding came from a bytecode `astore`
   // (ScalarSlotKind_Local) or an inlinee entry_state set (InlineeArg).
+  //
+  // M4.3: idempotent per (site, object_index) for the same duplicate-statepoint-
+  // id reason documented on attach_mirror_fields; a repeat that disagrees on
+  // klass mirror, slot or kind asserts, and the pool builder would otherwise
+  // emit two ObjectValues for one scalarized object.  `bindings` carries every
+  // frame home of the candidate (may be NULL for "no home").
   void attach_scalar_object(uint64_t statepoint_id, int object_index,
                             jobject klass_mirror, int slot_index,
-                            uint8_t slot_kind);
+                            uint8_t slot_kind,
+                            GrowableArray<ScalarSlotBinding*>* bindings = NULL);
 
   void register_global_var(uint64_t unique_id, GlobalVarType global_var_type, uint64_t target_value, jobject jobj = NULL);
 

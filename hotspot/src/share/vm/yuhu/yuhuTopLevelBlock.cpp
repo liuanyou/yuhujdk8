@@ -1689,7 +1689,14 @@ bool YuhuTopLevelBlock::do_llvm_inline_call(YuhuFunction*        func,
   // The stamps are gated on YuhuEscapeAnalysis (the flag that emits !yuhu.new)
   // rather than YuhuScalarReplacement so the classifier's anchor-home rule sees
   // the same metadata with the transform switched off.
+  //
+  // M4.3: each stamp also names the INLINEE's scope (`inlinee->
+  // inline_node_or_method()`, the same YuhuInlineNode the debug-info recorder
+  // registered a frame layout entry for), because inlinee_local_index indexes
+  // the callee's locals band.  EA used to prefer the caller-side astore and drop
+  // this binding entirely, which left the callee's receiver null after a deopt.
   int inlinee_local_index = 0;
+  YuhuInlineNodeOrMethod* inlinee_scope = inlinee->inline_node_or_method();
 
   int i = arg_slots - 1;
   if (!is_static) {
@@ -1698,7 +1705,8 @@ bool YuhuTopLevelBlock::do_llvm_inline_call(YuhuFunction*        func,
     call_args.push_back(recv_lv);
     if (YuhuEscapeAnalysis && recv_val->is_jobject() && recv_lv != NULL) {
       YuhuDebugInformationRecorder::get()->record_anchor_stack_slot((void*)recv_lv,
-                                                                    inlinee_local_index);
+                                                                    inlinee_local_index,
+                                                                    inlinee_scope);
     }
     inlinee_local_index += 1;  // receiver occupies one local slot
     i--;
@@ -1733,7 +1741,8 @@ bool YuhuTopLevelBlock::do_llvm_inline_call(YuhuFunction*        func,
         call_args.push_back(lv);
         if (YuhuEscapeAnalysis && lv != NULL) {
           YuhuDebugInformationRecorder::get()->record_anchor_stack_slot((void*)lv,
-                                                                        inlinee_local_index);
+                                                                        inlinee_local_index,
+                                                                        inlinee_scope);
         }
         break;
       }

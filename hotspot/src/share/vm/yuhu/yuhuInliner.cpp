@@ -65,10 +65,14 @@ class YuhuInlineBlock : public YuhuBlock {
       // Gate on YuhuEscapeAnalysis (the tag that makes a value an anchor), not
       // on YuhuScalarReplacement, so the classifier sees the same IR shape in
       // analysis-only mode as in scalarizing mode.
+      //
+      // M4.3: pass this inline block's own node -- `i` indexes the callee's
+      // locals, so the scope that owns the home is the callee, not the caller.
       if (YuhuEscapeAnalysis && value != NULL && value->is_jobject()) {
         llvm::Value* lv = value->jobject_value();
         if (lv != NULL) {
-          YuhuDebugInformationRecorder::get()->record_anchor_stack_slot((void*)lv, i);
+          YuhuDebugInformationRecorder::get()->record_anchor_stack_slot((void*)lv, i,
+                                                                        inline_node_or_method());
         }
       }
     }

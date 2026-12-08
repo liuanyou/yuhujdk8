@@ -999,32 +999,46 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
           // Pass now owns NewVals entries via the bundle; do not delete.
           (void)appendDeoptBundle(CI, NewVals);
           // Record mirror field descriptors on the DeoptBundle.  Later
-          // candidates in the same compile append their own entries to the
-          // same list; recorder reads bundle->mirror_fields in order to
-          // partition stackmap locations into [mirror ++ gc-live] and to
-          // reconstruct per-object ObjectValues in m41e1.
+          // candidates in the same compile append their own group to the same
+          // list; recorder reads bundle->mirror_fields in order to partition
+          // stackmap locations into [mirror ++ gc-live] and to reconstruct
+          // per-object ObjectValues in m41e1.
+          //
+          // M4.3: the group is labelled with this candidate's Idx so several
+          // scalarized objects sharing one call site stay separable, and the
+          // recorder's attach is idempotent per (site, object) because distinct
+          // llvm::CallInsts may carry the same statepoint id.
           GrowableArray<MirrorFieldInfo *> fields;
           for (const FieldRecord &FR : FieldList) {
             fields.append(new (Thread::current()->resource_area())
                 MirrorFieldInfo((int)Idx, (int)FR.Offset, FR.BT));
           }
-          rec->attach_mirror_fields(SiteId, &fields);
+          if (YuhuTraceEscapeAnalysis) {
+            YuhuDebugInformationRecorder *r = YuhuDebugInformationRecorder::get();
+            const DeoptBundle *B = r->lookup_deopt_bundle(SiteId);
+            const int already = (B != nullptr && B->mirror_fields != nullptr)
+                                    ? B->mirror_fields->length() : 0;
+            errs() << "YuhuScalarStep8: " << F.getName() << " idx=" << Idx
+                   << " site=" << SiteId << " group=" << FieldList.size()
+                   << " mirrors_before=" << already << "\n";
+          }
+          rec->attach_mirror_fields(SiteId, (int)Idx, &fields);
           // M4.2: read klass mirror pool index from operand 1 of `!yuhu.new`
           // and slot index from operand 0 of `!yuhu.astore_slot`.  Both are
           // instruction metadata carried verbatim across LLVM cloning passes
           // (AlwaysInliner / LoopUnroll / LoopRotate), so this works for
           // inlined-internal allocations as well as top-level ones.
           //
-          // M4.2 (scenario 11): an anchor that reaches an inlinee's
-          // entry_state()->set_local (Path A YuhuInlineBlock) or is passed as
-          // a Path B alwaysinline arg gets `!yuhu.astack_slot` stamped instead
-          // of `!yuhu.astore_slot` — neither binding goes through
-          // YuhuBlock::set_local, so no astore stamp fires.  If the anchor is
-          // ALSO bytecode-`astore`'d in the outer method (both tags present),
-          // prefer astore_slot: an outer-slot spill is what GC and describe_scope
-          // need for the caller scope, and it was written by an explicit
-          // user-visible store.  The inlinee-arg binding only describes how
-          // the anchor entered the inlinee's locals, not the caller-side home.
+          // M4.3 (multi-object / multi-home): each home tag is now a flat list of
+          // (i32 slot, i32 scope-pool-index) pairs, and BOTH tags are consumed.
+          // Step 6 rewrote every spill store of the anchor to null, so every home
+          // must be reconstructable: an object that is `astore`'d in the caller and
+          // then passed as an inlinee's receiver has a home in each scope.  The old
+          // "prefer astore, drop astack" rule kept only the caller's slot, and a
+          // deopt whose innermost scope was the inlinee reconstructed a null
+          // receiver -> NPE at the callee's first field access.  Each pair is
+          // labelled with the scope that owns the slot so the recorder can pick the
+          // right inline-chain entry instead of always chain[0].
           {
             jobject klass_mirror = NULL;
             int slot_index = -1;
@@ -1039,45 +1053,69 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
                 }
               }
             }
-            bool have_astore = false;
-            if (auto *SlotTag = Anchor->getMetadata("yuhu.astore_slot")) {
-              if (SlotTag->getNumOperands() >= 1) {
-                if (auto *CAM = dyn_cast_or_null<ConstantAsMetadata>(SlotTag->getOperand(0))) {
-                  if (auto *CI = dyn_cast<ConstantInt>(CAM->getValue())) {
-                    slot_index = (int)CI->getSExtValue();
-                    slot_kind = (uint8_t)ScalarSlotKind_Local;
-                    have_astore = true;
+            GrowableArray<ScalarSlotBinding *> Bindings(Thread::current()->resource_area(),
+                                                        4, 0, (ScalarSlotBinding *)NULL);
+            auto collectHomes = [&](const char *Tag, uint8_t Kind) {
+              llvm::MDNode *T = Anchor->getMetadata(Tag);
+              if (T == nullptr)
+                return;
+              for (unsigned o = 0; o + 1 < T->getNumOperands(); o += 2) {
+                auto *SlotM = dyn_cast_or_null<ConstantAsMetadata>(T->getOperand(o));
+                auto *ScopeM = dyn_cast_or_null<ConstantAsMetadata>(T->getOperand(o + 1));
+                if (SlotM == nullptr)
+                  continue;
+                auto *SlotC = dyn_cast<ConstantInt>(SlotM->getValue());
+                if (SlotC == nullptr)
+                  continue;
+                int Slot = (int)SlotC->getSExtValue();
+                int ScopeIdx = -1;
+                if (ScopeM != nullptr) {
+                  if (auto *ScopeC = dyn_cast<ConstantInt>(ScopeM->getValue()))
+                    ScopeIdx = (int)ScopeC->getSExtValue();
+                }
+                bool Duplicate = false;
+                for (int b = 0; b < Bindings.length(); ++b) {
+                  if (Bindings.at(b)->slot_index == Slot
+                      && Bindings.at(b)->scope_index == ScopeIdx) {
+                    Duplicate = true;
+                    break;
                   }
                 }
+                if (Duplicate)
+                  continue;
+                Bindings.append(new (Thread::current()->resource_area())
+                    ScalarSlotBinding(Slot, Kind, ScopeIdx));
               }
-            }
-            if (!have_astore) {
-              if (auto *StackTag = Anchor->getMetadata("yuhu.astack_slot")) {
-                if (StackTag->getNumOperands() >= 1) {
-                  if (auto *CAM = dyn_cast_or_null<ConstantAsMetadata>(StackTag->getOperand(0))) {
-                    if (auto *CI = dyn_cast<ConstantInt>(CAM->getValue())) {
-                      slot_index = (int)CI->getSExtValue();
-                      slot_kind = (uint8_t)ScalarSlotKind_InlineeArg;
-                    }
-                  }
-                }
-              }
+            };
+            // Local first so it stays the primary binding reported by the trace.
+            collectHomes("yuhu.astore_slot", (uint8_t)ScalarSlotKind_Local);
+            collectHomes("yuhu.astack_slot", (uint8_t)ScalarSlotKind_InlineeArg);
+            if (Bindings.length() > 0) {
+              slot_index = Bindings.at(0)->slot_index;
+              slot_kind = Bindings.at(0)->slot_kind;
             }
             if (klass_mirror != NULL && slot_index >= 0) {
               if (YuhuTraceEscapeAnalysis) {
                 // M4.2 (scenario 11): make the binding source observable -- a
                 // Local slot is the classic `astore` shape (M4.1), InlineeArg is
                 // the expression-stack / receiver shape that only the
-                // `!yuhu.astack_slot` stamp can produce.
+                // `!yuhu.astack_slot` stamp can produce.  M4.3: list every home.
                 errs() << "YuhuScalarStep8: " << F.getName() << " idx=" << Idx
                        << " slot=" << slot_index
                        << " kind="
                        << (slot_kind == (uint8_t)ScalarSlotKind_InlineeArg
                                ? "InlineeArg" : "Local")
-                       << "\n";
+                       << " homes=" << Bindings.length();
+                for (int b = 0; b < Bindings.length(); ++b) {
+                  errs() << " [" << Bindings.at(b)->slot_index << ":"
+                         << (Bindings.at(b)->slot_kind == (uint8_t)ScalarSlotKind_InlineeArg
+                                 ? "arg" : "loc")
+                         << "/scope" << Bindings.at(b)->scope_index << "]";
+                }
+                errs() << "\n";
               }
               rec->attach_scalar_object(SiteId, (int)Idx, klass_mirror, slot_index,
-                                        slot_kind);
+                                        slot_kind, &Bindings);
             }
           }
         }

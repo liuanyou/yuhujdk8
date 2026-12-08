@@ -783,24 +783,93 @@ public class EscAnalysisTest {
         return pad + p0 + p1 + p2 + p3 + bar((int) bar(N)) + hv + hw;
     }
 
-    // -------------------------------------------------------------------
-    // exprStackAcrossCall is NOT exercised by the default main() yet.  It
-    // reproduces a separate, pre-existing recorder defect:
+    // -----------------------------------------------------------------
+    // M4.3 multi-object fixture: TWO scalarized allocations that are both
+    // live at the SAME call boundary.
     //
+    // h1 (PrimHolder, plain field stores -- the localPrim shape) and h2
+    // (StackOnlyHolder, confined <init> inlined under
+    // +YuhuInlineInitializers) both classify NoEscape, so EA step 8 attaches
+    // one mirror group per candidate to one statepoint id: bar(N) is the
+    // deliberately oversized non-inlinable call, and both holders are read
+    // again after it, which keeps four mirror loads (h1.a, h1.b, h2.v, h2.w)
+    // alive at that single site.
+    //
+    // This is the shape the flat, per-instruction mirror append could not
+    // represent: describe_scope sliced the stackmap deopt section purely by
+    // scan position, so a second object's fields could land on the first
+    // object's Locations, and the +DeoptimizeALot reconstruction below has to
+    // materialize BOTH objects with their own field values for the result to
+    // match the oracle.
+    // -----------------------------------------------------------------
+    static long twoScalarsAcrossCall(int N) {
+        long pad = 0;
+        int p0 = 0, p1 = 1, p2 = 2, p3 = 3;
+        int p4 = 4, p5 = 5, p6 = 6, p7 = 7;
+        for (int i = 0; i < N; i++) {
+            if ((p0 & 1)  != 0) p0 += i; else p0 ^= 0x5a;
+            if ((p1 & 2)  == 0) p1 += i; else p1 ^= 0x33;
+            if ((p2 & 4)  != 0) p2 += i; else p2 ^= 0x77;
+            if ((p3 & 1)  == 0) p3 += i; else p3 ^= 0x1f;
+            if ((p4 & 8)  != 0) p4 += i; else p4 ^= 0x2b;
+            if ((p5 & 16) == 0) p5 += i; else p5 ^= 0x4d;
+            if ((p6 & 32) != 0) p6 += i; else p6 ^= 0x6e;
+            if ((p7 & 64) == 0) p7 += i; else p7 ^= 0x9a;
+            pad += p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;
+        }
+        PrimHolder h1 = new PrimHolder();
+        h1.a = N ^ HBASE;
+        h1.b = N + 5L;
+        StackOnlyHolder h2 = new StackOnlyHolder(N ^ HBASE, N + 17L);
+        pad += bar(N);                       // both objects live at this site
+        return pad + p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7
+               + h1.a + h1.b + h2.compute(N);
+    }
+
+    static long twoScalarsAcrossCallOracle(int N) {
+        long pad = 0;
+        int p0 = 0, p1 = 1, p2 = 2, p3 = 3;
+        int p4 = 4, p5 = 5, p6 = 6, p7 = 7;
+        for (int i = 0; i < N; i++) {
+            if ((p0 & 1)  != 0) p0 += i; else p0 ^= 0x5a;
+            if ((p1 & 2)  == 0) p1 += i; else p1 ^= 0x33;
+            if ((p2 & 4)  != 0) p2 += i; else p2 ^= 0x77;
+            if ((p3 & 1)  == 0) p3 += i; else p3 ^= 0x1f;
+            if ((p4 & 8)  != 0) p4 += i; else p4 ^= 0x2b;
+            if ((p5 & 16) == 0) p5 += i; else p5 ^= 0x4d;
+            if ((p6 & 32) != 0) p6 += i; else p6 ^= 0x6e;
+            if ((p7 & 64) == 0) p7 += i; else p7 ^= 0x9a;
+            pad += p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;
+        }
+        int h1a = N ^ HBASE;
+        long h1b = N + 5L;
+        int h2v = N ^ HBASE;
+        long h2w = N + 17L;
+        pad += bar(N);            // mirrors the shared call site of the fixture
+        return pad + p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7
+               + h1a + h1b + (bar(N) + h2v + h2w);
+    }
+
+    // -------------------------------------------------------------------
+    // exprStackAcrossCall runs only under -Dyuhu.exprAcrossCall=true (scenario
+    // 13 of test_escape_analysis.sh), so the other scenarios keep their exact
+    // fixture corpus.
+    //
+    // It is the regression test for a recorder defect that M4.3 removed:
     //   assert(... total_deopt >= mirror_count ...) failed: M4.2: stackmap
     //   deopt section shorter than mirror field count
-    //   (yuhuDebugInformationRecorder.cpp:832)
     //
     // Evidence (RS4GC dump of exprStackAcrossCall_t*_63): 14 gc.statepoint
-    // calls carry only 9 distinct statepoint ids -- id 10465 (the bci-22
-    // safepoint poll helper) appears on 5 separate instructions.  EA step 8
-    // attaches field mirrors per INSTRUCTION but YuhuDebugInformationRecorder::
-    // attach_mirror_fields APPENDS into a side table keyed by statepoint id, so
-    // that bundle's mirror_fields reaches 5*M while each emitted stackmap record
-    // still carries only M mirror slots.  Independent of the M4.3 classifier
-    // guard: the allocation classifies NoEscape with a valid InlineeArg home.
-    //
-    // Reproduce with:  -Dyuhu.exprAcrossCall=true
+    // calls carry only 9 distinct statepoint ids -- the bci-22 safepoint poll
+    // helper id appears on 5 separate instructions.  EA step 8 attaches field
+    // mirrors per INSTRUCTION while YuhuDebugInformationRecorder::
+    // attach_mirror_fields keyed its side table by statepoint id and APPENDED,
+    // so that bundle's mirror_fields reached 5*M while each emitted stackmap
+    // record still carried only M mirror slots.  attach_mirror_fields and
+    // attach_scalar_object are now idempotent per (site, object_index), so the
+    // table matches what every record of a shared id carries.  Independent of
+    // the M4.3 classifier guard: the allocation classifies NoEscape with a valid
+    // InlineeArg home.
     // -------------------------------------------------------------------
     static long check(String tag, long got, long want) {
         if (got != want) {
@@ -813,6 +882,10 @@ public class EscAnalysisTest {
     public static void main(String[] args) throws Exception {
         final int warmN    = 32;
         final int warmIter = 200_000;
+        // Scenario 13 (test_escape_analysis.sh) opts this fixture in; the other
+        // scenarios must not change shape because of it, so the switch is read
+        // once into a constant rather than per iteration.
+        final boolean acrossCall = System.getProperty("yuhu.exprAcrossCall") != null;
 
         for (int w = 0; w < warmIter; w++) {
             check("warm-localPrim", localPrim(warmN), localPrimOracle(warmN));
@@ -833,6 +906,12 @@ public class EscAnalysisTest {
                   viaPassingCtorOracle(warmN));
             check("warm-stackOnly", stackOnlyExprStack(warmN),
                   stackOnlyExprStackOracle(warmN));
+            check("warm-twoScalars", twoScalarsAcrossCall(warmN),
+                  twoScalarsAcrossCallOracle(warmN));
+            if (acrossCall) {
+                check("warm-acrossCall", exprStackAcrossCall(warmN),
+                      exprStackAcrossCallOracle(warmN));
+            }
         }
 
         final int bigN = 100_000;
@@ -855,9 +934,10 @@ public class EscAnalysisTest {
                   viaPassingCtorOracle(bigN));
             check("big-stackOnly",  stackOnlyExprStack(bigN),
                   stackOnlyExprStackOracle(bigN));
-            // Dormant pending the mirror-attach / duplicate-statepoint-id fix
-            // documented above the check() method.
-            if (System.getProperty("yuhu.exprAcrossCall") != null) {
+            check("big-twoScalars", twoScalarsAcrossCall(bigN),
+                  twoScalarsAcrossCallOracle(bigN));
+            // Opt-in fixture: expression-stack anchor live across a real call.
+            if (acrossCall) {
                 check("big-acrossCall", exprStackAcrossCall(bigN),
                       exprStackAcrossCallOracle(bigN));
             }

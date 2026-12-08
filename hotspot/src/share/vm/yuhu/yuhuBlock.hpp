@@ -113,10 +113,15 @@ class YuhuBlock : public YuhuTargetInvariants {
     // reconstructable at deopt.  Keying it on the transform flag would hide the
     // stamp in analysis-only mode (YuhuEscapeAnalysis on, YuhuScalarReplacement
     // off) and make that verdict depend on a flag that must not affect it.
+    //
+    // M4.3: the stamp also names THIS block's scope, because slot `index` is an
+    // index into this scope's locals band and the recorder has to graft the
+    // reconstructed ObjectValue onto the matching inline-chain entry.
     if (YuhuEscapeAnalysis && value->is_jobject()) {
       llvm::Value* lv = value->jobject_value();
       if (lv != NULL) {
-        YuhuDebugInformationRecorder::get()->record_anchor_slot((void*)lv, index);
+        YuhuDebugInformationRecorder::get()->record_anchor_slot((void*)lv, index,
+                                                                inline_node_or_method());
       }
     }
   }
