@@ -49,10 +49,24 @@ void YuhuDecacher::process_stack_slot(int          index,
 
   // Write the value to the frame if necessary
   if (stack_slot_needs_write(index, value)) {
-    write_value_to_frame(
+    Value* store = write_value_to_frame(
       YuhuType::to_stackType(value->basic_type()),
       value->generic_value(),
       adjusted_offset(value, offset));
+
+    if (value != NULL && value->is_jobject()) {
+        if (auto *anchor = dyn_cast<llvm::Instruction>(store)) {
+            SmallVector<llvm::Metadata *, 3> size_ops;
+            size_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                    llvm::Type::getInt64Ty(builder()->getContext()), statepoint_id())));
+            size_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                    llvm::Type::getInt8Ty(builder()->getContext()), SlotKind::SlotKind_Expr)));
+            // index is from bottom to top
+            size_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
+                    llvm::Type::getInt32Ty(builder()->getContext()), index)));
+            anchor->setMetadata("yuhu.slot.oop", MDNode::get(builder()->getContext(), size_ops));
+        }
+    }
   }
 
   // VerifyOops: validate every reference-typed slot in the caller's
@@ -114,10 +128,23 @@ void YuhuDecacher::process_local_slot(int          index,
 
   // Write the value to the frame if necessary
   if (local_slot_needs_write(index, value)) {
-    write_value_to_frame(
+    Value* store = write_value_to_frame(
       YuhuType::to_stackType(value->basic_type()),
       value->generic_value(),
       adjusted_offset(value, offset));
+
+      if (value != NULL && value->is_jobject()) {
+          if (auto *anchor = dyn_cast<llvm::Instruction>(store)) {
+              SmallVector<llvm::Metadata *, 3> size_ops;
+              size_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                      llvm::Type::getInt64Ty(builder()->getContext()), statepoint_id())));
+              size_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                      llvm::Type::getInt8Ty(builder()->getContext()), SlotKind::SlotKind_Local)));
+              size_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
+                      llvm::Type::getInt32Ty(builder()->getContext()), index)));
+              anchor->setMetadata("yuhu.slot.oop", MDNode::get(builder()->getContext(), size_ops));
+          }
+      }
   }
 
   // VerifyOops: same rationale as process_stack_slot, applied to the
@@ -511,10 +538,10 @@ void YuhuInlineEntryCacher::process_local_slot(int          index,
     value->type(), loaded, value->zero_checked());
 }
 
-void YuhuDecacher::write_value_to_frame(llvm::Type* type,
+Value* YuhuDecacher::write_value_to_frame(llvm::Type* type,
                                          Value*      value,
                                          int         offset) {
-  builder()->CreateStore(value, stack()->slot_addr(offset, type));
+  return builder()->CreateStore(value, stack()->slot_addr(offset, type));
 }
 
 Value* YuhuCacher::read_value_from_frame(llvm::Type* type, int offset) {

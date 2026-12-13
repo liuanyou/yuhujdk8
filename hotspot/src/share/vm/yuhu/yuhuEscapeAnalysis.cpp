@@ -353,42 +353,7 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
       }
     }
 
-    // M4.3 guard: anything that reached a frame slot is interpreter-visible at a
-    // safepoint, so a deopt there MUST be able to materialize it again.  Step 8
-    // can only do that through a recorded home: `!yuhu.astore_slot` (bytecode
-    // astore, stamped in YuhuBlock::set_local) or `!yuhu.astack_slot` (inlinee
-    // entry_state arg, stamped in the YuhuInlineBlock constructor and in
-    // do_call's Path-B arg binding), plus a registered klass mirror in operand 1
-    // of `!yuhu.new`.  A spill with no home makes step 8 skip
-    // attach_scalar_object silently: the ObjectValue never enters the pool, the
-    // reconstructed frame loses the object, and the first field access reads
-    // whatever the decacher left there.  Refuse instead of mis-reconstructing.
-    //
-    // Only meaningful when the scalarizing transform is actually enabled: with
-    // YuhuScalarReplacement off, EA is analysis-only, step 8 never attaches and
-    // do_new deliberately records pool index -1, so applying the rule there
-    // would downgrade verdicts for a flag that cannot affect correctness.
-    //
-    // The converse is NOT a hazard, which is why the trigger is "spilled" rather
-    // than "live across a call": an anchor that survives a call purely as an SSA
-    // temporary is absent from the reconstructed frame state, so the interpreter
-    // recomputes it from the surviving state and nothing needs materializing.
-      const llvm::Instruction *AnchorI = llvm::dyn_cast<llvm::Instruction>(Anchor);
-      jint SlotAstore = -1, SlotAStack = -1, KlassPoolIdx = -1;
-      readIntMetadataOp(AnchorI, "yuhu.astore_slot", 0, SlotAstore);
-      readIntMetadataOp(AnchorI, "yuhu.astack_slot", 0, SlotAStack);
-      readIntMetadataOp(AnchorI, "yuhu.new", 1, KlassPoolIdx);
-      if (SlotAstore < 0 && SlotAStack < 0) {
-        Reason = "spilled to a frame slot with no recorded anchor home "
-                 "(deopt could not reconstruct it)";
-        return YuhuEscapeState::ArgEscape;
-      }
-      if (KlassPoolIdx < 0) {
-        Reason = "spilled to a frame slot without a klass mirror "
-                 "(ObjectValue cannot be built)";
-        return YuhuEscapeState::ArgEscape;
-      }
-    }
+  }
 
   Reason = "confined to the method";
   return YuhuEscapeState::NoEscape;
@@ -655,7 +620,7 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
   // File naming mirrors the raw / RS4GC dumps: `_tmp_yuhu_ir_scalar_<fn>_<idx>_<stage>.ll`
   // (macOS/TCC rewrites the literal /tmp/ prefix into the JVM cwd).
   auto dump_stage = [&](const char *stage) {
-    if (!YuhuDumpIRToFile)
+    if (!YuhuTraceScalarReplacement || !YuhuDumpIRToFile)
       return;
     std::string fname = std::string("/tmp/yuhu_ir_scalar_") +
                         F.getName().str() + "_" +
@@ -669,8 +634,7 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
       F.getParent()->print(OS, nullptr);
       OS.flush();
     }
-    if (YuhuTraceEscapeAnalysis)
-      llvm::errs() << "YuhuScalar: wrote " << fname << "\n";
+    llvm::errs() << "YuhuScalar: wrote " << fname << "\n";
   };
 
   // 1. Create alloca [Size x i8] in entry block directly in addrspace(1),
@@ -687,12 +651,55 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
   else
     Alloca->insertInto(&Entry, Entry.end());
 
-  // 2. Replace all uses of the anchor (the %object phi or slow-path load)
-  //    with the AS1 alloca directly.  No addrspacecast needed.
+  // Replace all uses of the anchor (the %object phi or slow-path load)
+  // with the AS1 alloca directly.  No addrspacecast needed.
   Anchor->replaceAllUsesWith(Alloca);
-  dump_stage("post_step2");
+  dump_stage("post_step1");
 
-  // 3. Replace all uses of the fast-path allocation value.  In the
+    // collect metadata values of yuhu.local.oop and yuhu.stack.oop tags
+    YuhuDebugInformationRecorder *recorder = YuhuDebugInformationRecorder::get();
+    int pool_idx = -1;
+    if (auto *AnchorTag = Anchor->getMetadata("yuhu.new")) {
+        if (AnchorTag->getNumOperands() >= 2) {
+            if (auto *CAM = dyn_cast_or_null<ConstantAsMetadata>(AnchorTag->getOperand(1))) {
+                if (auto *CI = dyn_cast<ConstantInt>(CAM->getValue())) {
+                    pool_idx = (int)CI->getSExtValue();
+                }
+            }
+        }
+    }
+    assert(pool_idx != -1, "pool index should exist");
+    for (llvm::BasicBlock &BB : F) {
+        for (llvm::Instruction &I : BB) {
+            auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I);
+            if (!SI)
+                continue;
+            if (SI->getValueOperand() != Alloca)
+                continue;
+            if (!SI->getMetadata("yuhu.slot.oop"))
+                continue;
+            llvm::MDNode *T = SI->getMetadata("yuhu.slot.oop");
+            assert(T->getNumOperands() == 3, "Metadata should exist");
+            auto *statepoint_id_meta = dyn_cast_or_null<ConstantAsMetadata>(T->getOperand(0));
+            assert(statepoint_id_meta, "Should exist");
+            auto *statepoint_id = dyn_cast<ConstantInt>(statepoint_id_meta->getValue());
+            assert(statepoint_id, "Should exist");
+
+            auto *slot_kind_meta = dyn_cast_or_null<ConstantAsMetadata>(T->getOperand(1));
+            assert(slot_kind_meta, "Should exist");
+            auto *slot_kind = dyn_cast<ConstantInt>(slot_kind_meta->getValue());
+            assert(slot_kind, "Should exist");
+
+            auto *slot_index_meta = dyn_cast_or_null<ConstantAsMetadata>(T->getOperand(2));
+            assert(slot_index_meta, "Should exist");
+            auto *slot_index = dyn_cast<ConstantInt>(slot_index_meta->getValue());
+            assert(slot_index, "Should exist");
+
+            recorder->attach_scalar_object(statepoint_id->getSExtValue(), Idx, pool_idx, slot_kind->getSExtValue(), slot_index->getSExtValue());
+        }
+    }
+
+  // 2. Replace all uses of the fast-path allocation value.  In the
   //    TLAB+Eden phi case this is the %fast_object phi; in the TLAB-only case
   //    it is the raw tlab_object IntToPtr.  Both carry the initialize-block
   //    users (ptrtoint/memset chain, mark_addr GEP, klass store).  Replacing
@@ -720,9 +727,9 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
       Inc->replaceAllUsesWith(Alloca);
     }
   }
-  dump_stage("post_step3");
+  dump_stage("post_step2");
 
-  // 3b. Erase fast-path allocation side effects tagged by do_new via
+  // 3. Erase fast-path allocation side effects tagged by do_new via
   //     `!yuhu.alloc_fastpath`: the TLAB bump store, the shared-Eden CAS,
   //     and the heap-body memset.  None of them take an operand reachable
   //     through the anchor after InstCombine folds `inttoptr(phi(i64))` on
@@ -771,7 +778,7 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
       }
     }
   }
-  dump_stage("post_step3b");
+  dump_stage("post_step3");
 
   // 4. Erase the ptrtoint→inttoptr→memset chain rooted at Alloca.  do_new()
   //    zeroes the freshly allocated object via:
@@ -962,8 +969,7 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
     }
 
     if (!FieldList.empty()) {
-      YuhuDebugInformationRecorder *rec = YuhuDebugInformationRecorder::get();
-      if (YuhuTraceEscapeAnalysis) {
+      if (YuhuTraceScalarReplacement) {
         errs() << "YuhuScalarStep8: " << F.getName() << " idx=" << Idx
                << " fields=" << FieldList.size() << "\n";
       }
@@ -986,7 +992,7 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
           uint64_t SiteId = 0;
           if (!readStatepointId(CI, SiteId))
             continue;
-          if (rec->lookup_deopt_bundle(SiteId) == nullptr)
+          if (recorder->lookup_deopt_bundle(SiteId) == nullptr)
             continue;
           // Emit one load per field, right before the call.
           llvm::IRBuilder<> IRB(CI);
@@ -1013,118 +1019,22 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
             fields.append(new (Thread::current()->resource_area())
                 MirrorFieldInfo((int)Idx, (int)FR.Offset, FR.BT));
           }
-          if (YuhuTraceEscapeAnalysis) {
-            YuhuDebugInformationRecorder *r = YuhuDebugInformationRecorder::get();
-            const DeoptBundle *B = r->lookup_deopt_bundle(SiteId);
+          if (YuhuTraceScalarReplacement) {
+            const DeoptBundle *B = recorder->lookup_deopt_bundle(SiteId);
             const int already = (B != nullptr && B->mirror_fields != nullptr)
                                     ? B->mirror_fields->length() : 0;
             errs() << "YuhuScalarStep8: " << F.getName() << " idx=" << Idx
                    << " site=" << SiteId << " group=" << FieldList.size()
                    << " mirrors_before=" << already << "\n";
           }
-          rec->attach_mirror_fields(SiteId, (int)Idx, &fields);
-          // M4.2: read klass mirror pool index from operand 1 of `!yuhu.new`
-          // and slot index from operand 0 of `!yuhu.astore_slot`.  Both are
-          // instruction metadata carried verbatim across LLVM cloning passes
-          // (AlwaysInliner / LoopUnroll / LoopRotate), so this works for
-          // inlined-internal allocations as well as top-level ones.
-          //
-          // M4.3 (multi-object / multi-home): each home tag is now a flat list of
-          // (i32 slot, i32 scope-pool-index) pairs, and BOTH tags are consumed.
-          // Step 6 rewrote every spill store of the anchor to null, so every home
-          // must be reconstructable: an object that is `astore`'d in the caller and
-          // then passed as an inlinee's receiver has a home in each scope.  The old
-          // "prefer astore, drop astack" rule kept only the caller's slot, and a
-          // deopt whose innermost scope was the inlinee reconstructed a null
-          // receiver -> NPE at the callee's first field access.  Each pair is
-          // labelled with the scope that owns the slot so the recorder can pick the
-          // right inline-chain entry instead of always chain[0].
-          {
-            jobject klass_mirror = NULL;
-            int slot_index = -1;
-            uint8_t slot_kind = (uint8_t)ScalarSlotKind_Local;
-            if (auto *AnchorTag = Anchor->getMetadata("yuhu.new")) {
-              if (AnchorTag->getNumOperands() >= 2) {
-                if (auto *CAM = dyn_cast_or_null<ConstantAsMetadata>(AnchorTag->getOperand(1))) {
-                  if (auto *CI = dyn_cast<ConstantInt>(CAM->getValue())) {
-                    int pool_idx = (int)CI->getSExtValue();
-                    klass_mirror = rec->lookup_klass_mirror(pool_idx);
-                  }
-                }
-              }
-            }
-            GrowableArray<ScalarSlotBinding *> Bindings(Thread::current()->resource_area(),
-                                                        4, 0, (ScalarSlotBinding *)NULL);
-            auto collectHomes = [&](const char *Tag, uint8_t Kind) {
-              llvm::MDNode *T = Anchor->getMetadata(Tag);
-              if (T == nullptr)
-                return;
-              for (unsigned o = 0; o + 1 < T->getNumOperands(); o += 2) {
-                auto *SlotM = dyn_cast_or_null<ConstantAsMetadata>(T->getOperand(o));
-                auto *ScopeM = dyn_cast_or_null<ConstantAsMetadata>(T->getOperand(o + 1));
-                if (SlotM == nullptr)
-                  continue;
-                auto *SlotC = dyn_cast<ConstantInt>(SlotM->getValue());
-                if (SlotC == nullptr)
-                  continue;
-                int Slot = (int)SlotC->getSExtValue();
-                int ScopeIdx = -1;
-                if (ScopeM != nullptr) {
-                  if (auto *ScopeC = dyn_cast<ConstantInt>(ScopeM->getValue()))
-                    ScopeIdx = (int)ScopeC->getSExtValue();
-                }
-                bool Duplicate = false;
-                for (int b = 0; b < Bindings.length(); ++b) {
-                  if (Bindings.at(b)->slot_index == Slot
-                      && Bindings.at(b)->scope_index == ScopeIdx) {
-                    Duplicate = true;
-                    break;
-                  }
-                }
-                if (Duplicate)
-                  continue;
-                Bindings.append(new (Thread::current()->resource_area())
-                    ScalarSlotBinding(Slot, Kind, ScopeIdx));
-              }
-            };
-            // Local first so it stays the primary binding reported by the trace.
-            collectHomes("yuhu.astore_slot", (uint8_t)ScalarSlotKind_Local);
-            collectHomes("yuhu.astack_slot", (uint8_t)ScalarSlotKind_InlineeArg);
-            if (Bindings.length() > 0) {
-              slot_index = Bindings.at(0)->slot_index;
-              slot_kind = Bindings.at(0)->slot_kind;
-            }
-            if (klass_mirror != NULL && slot_index >= 0) {
-              if (YuhuTraceEscapeAnalysis) {
-                // M4.2 (scenario 11): make the binding source observable -- a
-                // Local slot is the classic `astore` shape (M4.1), InlineeArg is
-                // the expression-stack / receiver shape that only the
-                // `!yuhu.astack_slot` stamp can produce.  M4.3: list every home.
-                errs() << "YuhuScalarStep8: " << F.getName() << " idx=" << Idx
-                       << " slot=" << slot_index
-                       << " kind="
-                       << (slot_kind == (uint8_t)ScalarSlotKind_InlineeArg
-                               ? "InlineeArg" : "Local")
-                       << " homes=" << Bindings.length();
-                for (int b = 0; b < Bindings.length(); ++b) {
-                  errs() << " [" << Bindings.at(b)->slot_index << ":"
-                         << (Bindings.at(b)->slot_kind == (uint8_t)ScalarSlotKind_InlineeArg
-                                 ? "arg" : "loc")
-                         << "/scope" << Bindings.at(b)->scope_index << "]";
-                }
-                errs() << "\n";
-              }
-              rec->attach_scalar_object(SiteId, (int)Idx, klass_mirror, slot_index,
-                                        slot_kind, &Bindings);
-            }
-          }
+          recorder->attach_mirror_fields(SiteId, (int)Idx, &fields);
         }
       }
     }
   }
   dump_stage("post_step8");
 
-  if (YuhuTraceEscapeAnalysis) {
+  if (YuhuTraceScalarReplacement) {
     errs() << "YuhuScalarReplace: " << F.getName()
            << "  replaced " << Size << "-byte allocation with alloca\n";
   }

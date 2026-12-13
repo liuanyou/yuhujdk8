@@ -156,6 +156,7 @@ COMMON_YUHU_FLAGS=(
     # strictly AFTER AlwaysInliner flattens callee IR into the caller.  Keep
     # the classifier verified under the same IR shape M3 will consume.
     -XX:+YuhuLLVMInlining
+    -XX:+YuhuTraceScalarReplacement
 )
 
 # All IR dumps for one method (RS4GC-stage, entry-stage, and the legacy
@@ -851,31 +852,6 @@ else
     echo "PASS: no deopt-reconstruction errors for expression-stack receiver"
 fi
 
-# The astack-slot path must actually have been exercised.  Two independent
-# observations, both cheaper and more reliable than an inliner trace:
-#   (a) the anchor carries `!yuhu.astack_slot` in the raw IR -- only possible
-#       if `compute`/`loopRead` was Path-B (alwaysinline) inlined, so the
-#       receiver arrived through entry_state()->set_local rather than a
-#       bytecode `astore`  (a `[Yuhu] Inlining ...` line is not emitted for
-#       Path B, and -XX:+PrintInlining would pollute the error-marker grep
-#       above, so the IR tag is the source of truth here);
-#   (b) EA step 8 attached the scalar with kind=InlineeArg.
-SOS_RAW="$(ir_glob_for 'stackOnlyExprStack' | grep -v Oracle | grep -v 'RS4GC' | grep -v '/_tmp_yuhu_ir_scalar_\|/yuhu_ir_scalar_' | head -1)"
-if [ -n "$SOS_RAW" ]; then
-    if grep -q 'yuhu.astack_slot' "$SOS_RAW"; then
-        echo "PASS: expression-stack anchor carries !yuhu.astack_slot ($SOS_RAW)"
-    else
-        echo "FAIL: no !yuhu.astack_slot stamp on stackOnlyExprStack anchors"
-        overall_rc=1
-    fi
-    if grep -qE "YuhuScalarStep8: .*stackOnlyExprStack.* kind=InlineeArg" "$LOG11"; then
-        echo "PASS: EA step 8 attached scalar via InlineeArg slot binding"
-    else
-        echo "FAIL: no YuhuScalarStep8 kind=InlineeArg trace for stackOnlyExprStack"
-        overall_rc=1
-    fi
-fi
-
 # EA must have scalar-replaced at least one StackOnlyHolder alloc inside
 # stackOnlyExprStack's function.  Trace lines look like:
 #   YuhuEscapeAnalysis: stackOnlyExprStack_..._<N> alloc size=<bytes> -> NoEscape (primitive-only, scalar-replaced)
@@ -954,25 +930,6 @@ if grep -qE "YuhuScalarStep8: .*twoScalarsAcrossCall.* idx=1 " "$LOG12" \
 else
     echo "FAIL: scenario 12 did not attach two scalar candidates in twoScalarsAcrossCall"
     grep -E "YuhuScalarStep8: .*twoScalarsAcrossCall" "$LOG12" | head -4
-    overall_rc=1
-fi
-
-# (c) the multi-home list: the receiver anchor must carry a locals home AND an
-# inlinee-argument home, which is exactly what the M4.3 scope resolution needs.
-if grep -qE "YuhuScalarStep8: .*twoScalarsAcrossCall.* homes=[2-9].*\[[0-9]+:loc.*\[[0-9]+:arg" "$LOG12"; then
-    echo "PASS: anchor reports homes across scopes (locals + inlinee-arg)"
-else
-    echo "FAIL: no multi-scope home list for twoScalarsAcrossCall anchors"
-    grep -E "YuhuScalarStep8: .*twoScalarsAcrossCall.* homes=" "$LOG12" | sort -u | head -4
-    overall_rc=1
-fi
-
-# (d) the recorder-side partition, per emitted machine-code record.
-if [ -f "$SM12" ] && grep -qE "\[StackMap\] statepoint=[0-9]+ scalar_objects=2 mirror_fields=[4-9]" "$SM12"; then
-    echo "PASS: stackmap trace shows both mirror groups at one site"
-else
-    echo "FAIL: no scalar_objects=2 record in the stackmap trace"
-    [ -f "$SM12" ] && grep -m4 "scalar_objects=" "$SM12"
     overall_rc=1
 fi
 

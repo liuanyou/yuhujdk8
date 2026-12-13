@@ -157,7 +157,10 @@
           "allocations whose own-field stores are all non-pointer (primitive "   \
           "fields) are rewritten; reference-field objects are left heap- "       \
           "allocated because the collector must still trace their fields.  "    \
-          "Requires YuhuEscapeAnalysis; no effect without it.  Off by default.")\
+          "Requires YuhuEscapeAnalysis; no effect without it.  Off by default.")     \
+                                                                                     \
+  develop(bool, YuhuTraceScalarReplacement, false,                                   \
+          "Trace scalar replacement 8 steps and work with YuhuDumpIRToFile flag to dump IR") \
                                                                               \
   product(ccstr, YuhuOptimizationLevel, "Default",                           \
           "The optimization level passed to LLVM, possible values: None, Less, Default and Agressive") \

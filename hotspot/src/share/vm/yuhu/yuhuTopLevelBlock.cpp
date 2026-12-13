@@ -282,8 +282,8 @@ void YuhuTopLevelBlock::initialize() {
   _entry_block = function()->CreateBlock(name);
 }
 
-void YuhuTopLevelBlock::decache_for_Java_call(ciMethod *callee) {
-  YuhuJavaCallDecacher(function(), bci(), callee).scan(current_state());
+void YuhuTopLevelBlock::decache_for_Java_call(ciMethod *callee, uint64_t statepoint_id) {
+  YuhuJavaCallDecacher(function(), bci(), statepoint_id, callee).scan(current_state());
   for (int i = 0; i < callee->arg_size(); i++)
     xpop();
 }
@@ -308,8 +308,8 @@ void YuhuTopLevelBlock::cache_after_Java_call(ciMethod *callee, Value* call_resu
   YuhuJavaCallCacher(function(), callee).scan(current_state());
 }
 
-void YuhuTopLevelBlock::decache_for_VM_call() {
-  YuhuVMCallDecacher decacher(function(), bci());
+void YuhuTopLevelBlock::decache_for_VM_call(uint64_t statepoint_id) {
+  YuhuVMCallDecacher decacher(function(), bci(), statepoint_id);
   decacher.scan(current_state());
 }
 
@@ -329,8 +329,8 @@ void YuhuTopLevelBlock::cache_after_VM_call() {
 // returns nothing, so no argument slots are popped.  The decacher materializes
 // the COMPLETE frame state (all live slots), which the poll needs both for GC oop
 // scanning and for DeoptimizeALot / deopt-at-safepoint frame reconstruction.
-void YuhuTopLevelBlock::decache_for_safepoint_call() {
-  YuhuVMCallDecacher decacher(function(), bci());
+void YuhuTopLevelBlock::decache_for_safepoint_call(uint64_t statepoint_id) {
+  YuhuVMCallDecacher decacher(function(), bci(), statepoint_id);
   decacher.scan(current_state());
 }
 
@@ -352,8 +352,8 @@ void YuhuTopLevelBlock::cache_after_safepoint_call() {
 // every slot, not just oops) because the scope chain carries the whole frame
 // state.  The invoke arguments were already popped above, so -- unlike
 // decache_for_Java_call -- this performs no xpop().
-void YuhuTopLevelBlock::decache_for_inlinee_call() {
-    YuhuVMCallDecacher(function(), bci()).scan(current_state());
+void YuhuTopLevelBlock::decache_for_inlinee_call(uint64_t statepoint_id) {
+    YuhuVMCallDecacher(function(), bci(), statepoint_id).scan(current_state());
 }
 
 // Re-read the caller's oop frame slots after the (flattened) inlinee call, keeping
@@ -364,8 +364,8 @@ void YuhuTopLevelBlock::cache_after_inlinee_call() {
   YuhuVMCallCacher(function()).scan(current_state());
 }
 
-void YuhuTopLevelBlock::decache_for_trap() {
-  YuhuTrapDecacher(function(), bci()).scan(current_state());
+void YuhuTopLevelBlock::decache_for_trap(uint64_t statepoint_id) {
+  YuhuTrapDecacher(function(), bci(), statepoint_id).scan(current_state());
 }
 
 void YuhuTopLevelBlock::emit_IR() {
@@ -789,7 +789,7 @@ void YuhuTopLevelBlock::maybe_add_safepoint(bool is_method_entry_safepoint) {
     // ("Instruction does not dominate all uses").  The successor's state values
     // already dominate entry, so no spill is needed here.
     if (!is_method_entry_safepoint) {
-      decache_for_safepoint_call();
+      decache_for_safepoint_call(statepoint_id);
     }
 
     register_deopt_bundle(statepoint_id);
@@ -953,9 +953,10 @@ void YuhuTopLevelBlock::register_deopt_bundle(uint64_t statepoint_id) {
 }
 
 void YuhuTopLevelBlock::do_trap(int trap_request) {
-  decache_for_trap();
+    uint64_t statepoint_id = YuhuStatepointIDGenerator::next();
 
-  uint64_t statepoint_id = YuhuStatepointIDGenerator::next();
+  decache_for_trap(statepoint_id);
+
     // Build deopt operand bundle with all live JVM state
     register_deopt_bundle(statepoint_id);
 
@@ -1675,45 +1676,14 @@ bool YuhuTopLevelBlock::do_llvm_inline_call(YuhuFunction*        func,
   std::vector<llvm::Value*> call_args;
   int arg_slots = call_method->arg_size();
 
-  // M4.2 (scenario 11): track the inlinee's local-slot index for each
-  // argument we bind.  For a Path B alwaysinline callee, YuhuInlineEntryCacher
-  // binds each inlinee local slot to the corresponding llvm::Argument*, but
-  // that pointer is a Value, not an Instruction, so record_anchor_slot's
-  // dyn_cast<Instruction> check would reject it.  Instead we stamp the
-  // caller-side anchor instruction (the actual llvm::Instruction marked
-  // !yuhu.new) with `!yuhu.astack_slot` here, so EA step 8 can still resolve
-  // slot_index after AlwaysInlinerPass RAUWs the Argument away and the
-  // anchor becomes the live SSA value for this local slot.  Receiver is
-  // always inlinee local[0] for non-static; subsequent Java parameters follow
-  // in declaration order and occupy `size(sig->type_at(k))` slots each.
-  // The stamps are gated on YuhuEscapeAnalysis (the flag that emits !yuhu.new)
-  // rather than YuhuScalarReplacement so the classifier's anchor-home rule sees
-  // the same metadata with the transform switched off.
-  //
-  // M4.3: each stamp also names the INLINEE's scope (`inlinee->
-  // inline_node_or_method()`, the same YuhuInlineNode the debug-info recorder
-  // registered a frame layout entry for), because inlinee_local_index indexes
-  // the callee's locals band.  EA used to prefer the caller-side astore and drop
-  // this binding entirely, which left the callee's receiver null after a deopt.
-  int inlinee_local_index = 0;
-  YuhuInlineNodeOrMethod* inlinee_scope = inlinee->inline_node_or_method();
-
   int i = arg_slots - 1;
   if (!is_static) {
     YuhuValue* recv_val = xstack(i);
-    llvm::Value* recv_lv = recv_val->jobject_value();
-    call_args.push_back(recv_lv);
-    if (YuhuEscapeAnalysis && recv_val->is_jobject() && recv_lv != NULL) {
-      YuhuDebugInformationRecorder::get()->record_anchor_stack_slot((void*)recv_lv,
-                                                                    inlinee_local_index,
-                                                                    inlinee_scope);
-    }
-    inlinee_local_index += 1;  // receiver occupies one local slot
+    call_args.push_back(recv_val->jobject_value());
     i--;
   }
   for (; i >= 0; i--) {
     YuhuValue* v = xstack(i);
-    int slot_size = 1;
     switch (v->basic_type()) {
       case T_BOOLEAN:
       case T_BYTE:
@@ -1725,7 +1695,6 @@ bool YuhuTopLevelBlock::do_llvm_inline_call(YuhuFunction*        func,
       case T_LONG:
         call_args.push_back(v->jlong_value());
         i--;  // skip the padding slot of the two-word value
-        slot_size = 2;
         break;
       case T_FLOAT:
         call_args.push_back(v->jfloat_value());
@@ -1733,23 +1702,15 @@ bool YuhuTopLevelBlock::do_llvm_inline_call(YuhuFunction*        func,
       case T_DOUBLE:
         call_args.push_back(v->jdouble_value());
         i--;  // skip the padding slot of the two-word value
-        slot_size = 2;
         break;
       case T_OBJECT:
       case T_ARRAY: {
-        llvm::Value* lv = v->jobject_value();
-        call_args.push_back(lv);
-        if (YuhuEscapeAnalysis && lv != NULL) {
-          YuhuDebugInformationRecorder::get()->record_anchor_stack_slot((void*)lv,
-                                                                        inlinee_local_index,
-                                                                        inlinee_scope);
-        }
+        call_args.push_back(v->jobject_value());
         break;
       }
       default:
         ShouldNotReachHere();
     }
-    inlinee_local_index += slot_size;
   }
 
   // Pop the receiver (if any) and the arguments off the expression stack.  The
@@ -1766,7 +1727,7 @@ bool YuhuTopLevelBlock::do_llvm_inline_call(YuhuFunction*        func,
     // chain.  The invoke arguments were already popped above, so this captures the
     // caller's post-invoke state -- matching the "register deopt bundle after
     // decache" ordering used for Java calls.
-    decache_for_inlinee_call();
+    decache_for_inlinee_call(statepoint_id);
     // must register deopt bundle after decache_for_Java_call pops values from expression stack
     // bci here doesn't need to be re-executed
     register_deopt_bundle(statepoint_id);
@@ -2225,11 +2186,12 @@ void YuhuTopLevelBlock::do_call() {
       compiled_entry_address = YuhuRuntime::generate_static_call_stub(call_method, target(), &stk_basic_types);
   }
 
+    uint64_t statepoint_id = YuhuStatepointIDGenerator::next();
+
   // NOW it's safe to decache (this will xpop() all arguments)
   // This creates an OopMap at the call site
-  decache_for_Java_call(call_method);
+  decache_for_Java_call(call_method, statepoint_id);
 
-    uint64_t statepoint_id = YuhuStatepointIDGenerator::next();
     // must register deopt bundle after decache_for_Java_call pops values from expression stack
     // bci here doesn't need to be re-executed
     register_deopt_bundle(statepoint_id);
@@ -2317,20 +2279,6 @@ void YuhuTopLevelBlock::do_call() {
     call->setAttributes(Attrs);
 
     Value* call_result = call;
-
-  // NOTE: Unlike Shark, we use the correct function return type instead of jint.
-  // Shark uses a special entry point that returns jint (deoptimization count),
-  // but Yuhu calls standard _from_compiled_entry which returns the actual method result.
-  // Therefore, call_result contains the actual return value (e.g., object reference for array()).
-  // Deoptimization is detected through check_pending_exception() below, not through the return value.
-  // The call_result is passed to cache_after_Java_call() below to properly store return values.
-
-  // IMPORTANT: Create another OopMap at the return point
-  // The decache_for_Java_call() above created an OopMap at the call site,
-  // but we also need an OopMap at the return address because deoptimization
-  // can happen when returning from the callee.
-  // We use YuhuJavaCallDecacher again to create an OopMap at this return point.
-  YuhuJavaCallDecacher(function(), bci(), call_method).scan(current_state());
 
   // Pre-call interpreter frame: if handler dispatch deopts for an unloaded
   // catch klass, the re-executed invoke needs its operands, not the result.
@@ -2956,15 +2904,9 @@ void YuhuTopLevelBlock::do_new() {
     size_t alloc_size = klass->size_helper() << LogHeapWordSize;
     // M4.2: klass mirror pool index encoded as the second operand of the
     // `!yuhu.new` MDNode.  Pool entries are owned by the per-compile
-    // YuhuDebugInformationRecorder.  When YuhuScalarReplacement is OFF the
-    // index is -1; EA sees the -1 and skips ObjectValue construction.
-    // llvm::-qualified: HotSpot declares its own global ::Metadata (codeBlob.hpp)
-    // and ::Type (opto/phaseX.hpp).
-    int pool_idx = -1;
-    if (YuhuEscapeAnalysis) {
+    // YuhuDebugInformationRecorder.
       jobject mirror = klass->java_mirror()->constant_encoding();
-      pool_idx = YuhuDebugInformationRecorder::get()->register_klass_mirror(mirror);
-    }
+      int pool_idx = YuhuDebugInformationRecorder::get()->register_klass_mirror(mirror);
     SmallVector<llvm::Metadata *, 3> size_ops;
     size_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
       llvm::Type::getInt64Ty(builder()->getContext()), alloc_size)));

@@ -217,24 +217,24 @@ class YuhuTopLevelBlock : public YuhuBlock {
 
   // Cache and decache
  private:
-  void decache_for_Java_call(ciMethod* callee);
+  void decache_for_Java_call(ciMethod* callee, uint64_t statepoint_id);
   void cache_after_Java_call(ciMethod* callee, llvm::Value* call_result);
-  void decache_for_VM_call();
+  void decache_for_VM_call(uint64_t statepoint_id);
   void cache_after_VM_call();
   // A safepoint poll is a void-returning stub call that can suspend for GC and
   // can be redirected to the deopt handler, so its frame-state requirements are
   // identical to a VM call: every cached oop must be materialized into its
   // nominal frame slot before the poll, and reloaded afterwards.
-  void decache_for_safepoint_call();
+  void decache_for_safepoint_call(uint64_t statepoint_id);
   void cache_after_safepoint_call();
   // A Path B inlinee invoke records a deopt bundle so the CALLER participates as
   // a level in the inline scope chain; the caller's full frame state must be
   // materialized at the invoke bci so that scope description / reconstruction is
   // valid.  The invoke arguments are already popped at the call site, so unlike
   // decache_for_Java_call this performs no xpop.
-  void decache_for_inlinee_call();
+  void decache_for_inlinee_call(uint64_t statepoint_id);
   void cache_after_inlinee_call();
-  void decache_for_trap();
+  void decache_for_trap(uint64_t statepoint_id);
 
   // Monitors
  private:
@@ -335,7 +335,7 @@ class YuhuTopLevelBlock : public YuhuBlock {
                                                               CallSiteType::vm_call, bci());
     
     // Step 6: Decache oops for VM call (creates OopMap with virtual_offset)
-    decache_for_VM_call();
+    decache_for_VM_call(statepoint_id);
 
       register_deopt_bundle(statepoint_id);
     

@@ -245,18 +245,33 @@ void TracingIRCompiler::parseStackMap(llvm::Expected<std::unique_ptr<llvm::objec
 
                 // either call site or patch point comes to here
                 recorder->register_stack_map(StatepointID, InstructionOffset);
+                int i = 0;
+                int total_deopt = 0;
                 for (auto LocationRecord: StatepointRecord.locations()) {
                     auto Kind = LocationRecord.getKind();
+                    if (i == 0 || i == 1 || i == 2) {
+                        assert(Kind == StackMapParser::LocationKind::Constant, "First 3 constant should be CC, Flags, NumDeopts");
+                    }
                     if (Kind == StackMapParser::LocationKind::Direct) {
                         uint32_t DwarfRegNum = LocationRecord.getDwarfRegNum();
                         int32_t Offset = LocationRecord.getOffset();
                         if (YuhuTraceMachineCode) {
-                            if (YuhuStackMapFile != NULL) {
-                                YUHU_STACK_MAP_LOG("[StackMap]     GC Root at stack offset: %d , Direct: %d",
-                                                   Offset, DwarfRegNum);
+                            if (i > total_deopt && i <= total_deopt + 2) {
+                                if (YuhuStackMapFile != NULL) {
+                                    YUHU_STACK_MAP_LOG("[StackMap]     Deopt Operand at stack offset: %d , Direct: %d",
+                                                       Offset, DwarfRegNum);
+                                } else {
+                                    errs() << "[StackMap]     Deopt Operand at stack offset: " << Offset << " , Direct: "
+                                           << DwarfRegNum << "\n";
+                                }
                             } else {
-                                errs() << "[StackMap]     GC Root at stack offset: " << Offset << " , Direct: "
-                                       << DwarfRegNum << "\n";
+                                if (YuhuStackMapFile != NULL) {
+                                    YUHU_STACK_MAP_LOG("[StackMap]     GC Root at stack offset: %d , Direct: %d",
+                                                       Offset, DwarfRegNum);
+                                } else {
+                                    errs() << "[StackMap]     GC Root at stack offset: " << Offset << " , Direct: "
+                                           << DwarfRegNum << "\n";
+                                }
                             }
                         }
                         recorder->register_stack_map_location_data(StatepointID,
@@ -267,10 +282,18 @@ void TracingIRCompiler::parseStackMap(llvm::Expected<std::unique_ptr<llvm::objec
                     } else if (Kind == StackMapParser::LocationKind::Register) {
                         uint32_t DwarfRegNum = LocationRecord.getDwarfRegNum();
                         if (YuhuTraceMachineCode) {
-                            if (YuhuStackMapFile != NULL) {
-                                YUHU_STACK_MAP_LOG("[StackMap]     GC Root in register: %d", (int) DwarfRegNum);
+                            if (i > total_deopt && i <= total_deopt + 2) {
+                                if (YuhuStackMapFile != NULL) {
+                                    YUHU_STACK_MAP_LOG("[StackMap]     Deopt Operand in register: %d", (int) DwarfRegNum);
+                                } else {
+                                    errs() << "[StackMap]     Deopt Operand in register: " << (int) DwarfRegNum << "\n";
+                                }
                             } else {
-                                errs() << "[StackMap]     GC Root in register: " << (int) DwarfRegNum << "\n";
+                                if (YuhuStackMapFile != NULL) {
+                                    YUHU_STACK_MAP_LOG("[StackMap]     GC Root in register: %d", (int) DwarfRegNum);
+                                } else {
+                                    errs() << "[StackMap]     GC Root in register: " << (int) DwarfRegNum << "\n";
+                                }
                             }
                         }
                         recorder->register_stack_map_location_data(StatepointID,
@@ -282,12 +305,22 @@ void TracingIRCompiler::parseStackMap(llvm::Expected<std::unique_ptr<llvm::objec
                         uint32_t DwarfRegNum = LocationRecord.getDwarfRegNum();
                         int32_t Offset = LocationRecord.getOffset();
                         if (YuhuTraceMachineCode) {
-                            if (YuhuStackMapFile != NULL) {
-                                YUHU_STACK_MAP_LOG("[StackMap]     GC Root at stack offset: %d , Indirect: %d",
-                                                   Offset, DwarfRegNum);
+                            if (i > total_deopt && i <= total_deopt + 2) {
+                                if (YuhuStackMapFile != NULL) {
+                                    YUHU_STACK_MAP_LOG("[StackMap]     Deopt Operand at stack offset: %d , Indirect: %d",
+                                                       Offset, DwarfRegNum);
+                                } else {
+                                    errs() << "[StackMap]     Deopt Operand at stack offset: " << Offset << " , Indirect: "
+                                           << DwarfRegNum << "\n";
+                                }
                             } else {
-                                errs() << "[StackMap]     GC Root at stack offset: " << Offset << " , Indirect: "
-                                       << DwarfRegNum << "\n";
+                                if (YuhuStackMapFile != NULL) {
+                                    YUHU_STACK_MAP_LOG("[StackMap]     GC Root at stack offset: %d , Indirect: %d",
+                                                       Offset, DwarfRegNum);
+                                } else {
+                                    errs() << "[StackMap]     GC Root at stack offset: " << Offset << " , Indirect: "
+                                           << DwarfRegNum << "\n";
+                                }
                             }
                         }
                         recorder->register_stack_map_location_data(StatepointID,
@@ -298,10 +331,36 @@ void TracingIRCompiler::parseStackMap(llvm::Expected<std::unique_ptr<llvm::objec
                     } else if (Kind == StackMapParser::LocationKind::Constant) {
                         uint32_t constant = LocationRecord.getSmallConstant();
                         if (YuhuTraceMachineCode) {
-                            if (YuhuStackMapFile != NULL) {
-                                YUHU_STACK_MAP_LOG("[StackMap]     Constant: %d", constant);
+                            if (i == 0) {
+                                if (YuhuStackMapFile != NULL) {
+                                    YUHU_STACK_MAP_LOG("[StackMap]     CC Constant: %d", constant);
+                                } else {
+                                    errs() << "[StackMap]     CC Constant: " << constant << "\n";
+                                }
+                            } else if (i == 1) {
+                                if (YuhuStackMapFile != NULL) {
+                                    YUHU_STACK_MAP_LOG("[StackMap]     Flags Constant: %d", constant);
+                                } else {
+                                    errs() << "[StackMap]     Flags Constant: " << constant << "\n";
+                                }
+                            } else if (i == 2) {
+                                if (YuhuStackMapFile != NULL) {
+                                    YUHU_STACK_MAP_LOG("[StackMap]     NumDeopts Constant: %d", constant);
+                                } else {
+                                    errs() << "[StackMap]     NumDeopts Constant: " << constant << "\n";
+                                }
+                            } else if (i > total_deopt && i <= total_deopt + 2) {
+                                if (YuhuStackMapFile != NULL) {
+                                    YUHU_STACK_MAP_LOG("[StackMap]     Deopt Operand Constant: %d", constant);
+                                } else {
+                                    errs() << "[StackMap]     Deopt Operand Constant: " << constant << "\n";
+                                }
                             } else {
-                                errs() << "[StackMap]     Constant: " << constant << "\n";
+                                if (YuhuStackMapFile != NULL) {
+                                    YUHU_STACK_MAP_LOG("[StackMap]     Constant: %d", constant);
+                                } else {
+                                    errs() << "[StackMap]     Constant: " << constant << "\n";
+                                }
                             }
                         }
                         // record every location, otherwise call site may not find corresponding stack map
@@ -311,16 +370,29 @@ void TracingIRCompiler::parseStackMap(llvm::Expected<std::unique_ptr<llvm::objec
                                                                    0,
                                                                    0,
                                                                    constant);
+                        if (i == 2) {
+                            total_deopt = constant;
+                        }
                     } else if (Kind == StackMapParser::LocationKind::ConstantIndex) {
                         uint32_t constantIndex = LocationRecord.getConstantIndex();
                         uint64_t constant = Parser.getConstant(constantIndex).getValue();
                         if (YuhuTraceMachineCode) {
-                            if (YuhuStackMapFile != NULL) {
-                                YUHU_STACK_MAP_LOG("[StackMap]     ConstantIndex: %d , value: %llu",
-                                                   constantIndex, constant);
+                            if (i > total_deopt && i <= total_deopt + 2) {
+                                if (YuhuStackMapFile != NULL) {
+                                    YUHU_STACK_MAP_LOG("[StackMap]     Deopt Operand ConstantIndex: %d , value: %llu",
+                                                       constantIndex, constant);
+                                } else {
+                                    errs() << "[StackMap]     Deopt Operand ConstantIndex: " << constantIndex << " , value: "
+                                           << constant << "\n";
+                                }
                             } else {
-                                errs() << "[StackMap]     ConstantIndex: " << constantIndex << " , value: "
-                                       << constant << "\n";
+                                if (YuhuStackMapFile != NULL) {
+                                    YUHU_STACK_MAP_LOG("[StackMap]     ConstantIndex: %d , value: %llu",
+                                                       constantIndex, constant);
+                                } else {
+                                    errs() << "[StackMap]     ConstantIndex: " << constantIndex << " , value: "
+                                           << constant << "\n";
+                                }
                             }
                         }
                         // record every location, otherwise call site may not find corresponding stack map
@@ -331,6 +403,7 @@ void TracingIRCompiler::parseStackMap(llvm::Expected<std::unique_ptr<llvm::objec
                                                                    0,
                                                                    constant);
                     }
+                    ++i;
                 }
             }
         }

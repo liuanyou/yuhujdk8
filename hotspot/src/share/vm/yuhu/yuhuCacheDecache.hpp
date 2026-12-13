@@ -63,15 +63,20 @@ class YuhuCacherDecacher : public YuhuStateScanner {
 
 class YuhuDecacher : public YuhuCacherDecacher {
  protected:
-  YuhuDecacher(YuhuFunction* function, int bci)
-    : YuhuCacherDecacher(function), _bci(bci) {}
+  YuhuDecacher(YuhuFunction* function, int bci, uint64_t statepoint_id)
+    : YuhuCacherDecacher(function), _bci(bci), _statepoint_id(statepoint_id) {}
 
  private:
   int _bci;
+  uint64_t _statepoint_id;
 
  protected:
   int bci() const {
     return _bci;
+  }
+
+  uint64_t statepoint_id() const {
+      return _statepoint_id;
   }
 
  private:
@@ -179,15 +184,15 @@ class YuhuDecacher : public YuhuCacherDecacher {
 
   // Writer helper
  protected:
-  void write_value_to_frame(llvm::Type* type,
+  llvm::Value* write_value_to_frame(llvm::Type* type,
                             llvm::Value*      value,
                             int               offset);
 };
 
 class YuhuJavaCallDecacher : public YuhuDecacher {
  public:
-  YuhuJavaCallDecacher(YuhuFunction* function, int bci, ciMethod* callee)
-    : YuhuDecacher(function, bci), _callee(callee) {}
+  YuhuJavaCallDecacher(YuhuFunction* function, int bci, uint64_t statepoint_id, ciMethod* callee)
+    : YuhuDecacher(function, bci, statepoint_id), _callee(callee) {}
 
  private:
   ciMethod* _callee;
@@ -223,8 +228,8 @@ class YuhuJavaCallDecacher : public YuhuDecacher {
 
 class YuhuVMCallDecacher : public YuhuDecacher {
  public:
-  YuhuVMCallDecacher(YuhuFunction* function, int bci)
-    : YuhuDecacher(function, bci) {}
+  YuhuVMCallDecacher(YuhuFunction* function, int bci, uint64_t statepoint_id)
+    : YuhuDecacher(function, bci, statepoint_id) {}
 
   // Full frame state (see YuhuJavaCallDecacher): materialize every live slot so a
   // deopt / DeoptimizeALot at this VM-call site can rebuild the interpreter frame.
@@ -249,8 +254,8 @@ class YuhuVMCallDecacher : public YuhuDecacher {
 
 class YuhuTrapDecacher : public YuhuDecacher {
  public:
-  YuhuTrapDecacher(YuhuFunction* function, int bci)
-    : YuhuDecacher(function, bci) {}
+  YuhuTrapDecacher(YuhuFunction* function, int bci, uint64_t statepoint_id)
+    : YuhuDecacher(function, bci, statepoint_id) {}
 
   // Stack slot helpers
  protected:
