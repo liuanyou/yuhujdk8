@@ -123,8 +123,17 @@ llvm::FunctionType* YuhuFunction::generate_inlinee_entry_point_type() const {
 // and "current function" pointer must be saved and restored around the call,
 // otherwise the caller's own IR would be emitted into the wrong function /
 // at the wrong place when control returns here.
+//
+// A Path B inlinee may itself hold inlineees: YuhuInlinePlanner::walk_bytecodes
+// records a multi-level tree (up to YuhuMaxInlineLevel) and YuhuTopLevelBlock::
+// do_call routes a depth-2+ invoke site found through the inlinee's own
+// YuhuInlineNode to do_llvm_inline_call, which reaches here with `this` being
+// that inlinee.  Each function caches inlinees against its OWN _inlinees list,
+// keyed by the invoke-site node; the save/restore around build_inlinee keeps
+// the shared builder correct across the nesting, and AlwaysInlinerPass flattens
+// every alwaysinline function module-wide regardless of which YuhuFunction
+// references it, so a nested inlinee needs no special handling downstream.
 YuhuFunction* YuhuFunction::get_or_build_inlinee(YuhuInlineTree* inline_tree, YuhuInlineNode* inline_node, const char* name) {
-  assert(!_is_inlinee, "only the outermost function may hold inlinees");
   ciMethod* target = inline_node->method();
 
   // Key the cache by the invoke-site YuhuInlineNode, NOT by target method.  The

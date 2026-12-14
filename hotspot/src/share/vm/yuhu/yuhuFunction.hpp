@@ -106,15 +106,17 @@ class YuhuFunction : public YuhuTargetInvariants {
   llvm::Value*                     _x0_slot; // 8th int-like argument
   bool                             _is_inlinee;  // True for a callee built as a separate, alwaysinline llvm::Function
 
-  // Inlinees built for this (non-inlinee) function's call sites, keyed by the
+  // Inlinees built for THIS function's call sites, keyed by the
   // invoke-site YuhuInlineNode (NOT by target method), so that two call sites
   // invoking the same method each get their own llvm::Function with per-site
   // statepoint / deopt-bundle / frame-layout metadata; sharing by method caused
   // OopMap over-claims when the same method was inlined at multiple bcis.  The
   // AlwaysInliner clones each inlinee's body into the caller anyway, so this
-  // does not grow emitted code size.  Empty on an
-  // inlinee itself, since an inlinee is guaranteed (by YuhuInliner::
-  // is_llvm_inlineable) to contain no call sites at all.
+  // does not grow emitted code size.  An inlinee keeps its OWN list: a Path B
+  // inlinee may hold depth-2+ inlineees (YuhuInlinePlanner::walk_bytecodes
+  // records a multi-level tree and do_call routes them through this function's
+  // get_or_build_inlinee), so this is non-empty on an inlinee whenever the
+  // inlined body itself contains an LLVM-inlinable call site.
   GrowableArray<YuhuFunction*> _inlinees;
 
  public:
