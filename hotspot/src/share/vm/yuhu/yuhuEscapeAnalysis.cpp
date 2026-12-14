@@ -155,16 +155,9 @@ bool asFrameSlot(const Value *Addr, const llvm::DataLayout &DL,
 static bool readIntMetadataOp(const llvm::Instruction *I, const char *Tag,
                               unsigned Op, jint &Out);
 
-// M4.3: a NoEscape verdict additionally requires the anchor to have a recorded
-// deopt home whenever it was spilled into a frame slot -- see the anchor-home
-// guard at the end of this function.  Frame-state visibility without a home is
-// unreconstructable, so it degrades to ArgEscape rather than NoEscape.  The
-// `!yuhu.astore_slot` / `!yuhu.astack_slot` stamps are emitted under
-// YuhuEscapeAnalysis (together with `!yuhu.new` itself), while the guard itself
-// only runs when YuhuScalarReplacement enables the materialization it protects.
 YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &DL,
                                    const Function *F, const char *&Reason,
-                                   bool &Out_HasRefField) {
+                                   bool &Out_HasRefField, SmallVector<const StoreInst*, 32> &Slot_Oops) {
   Out_HasRefField = false;
   SmallVector<const User *, 32> Work;
   for (const User *U : Anchor->users())
@@ -214,6 +207,8 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
     }
 
     if (const auto *SI = dyn_cast<StoreInst>(U)) {
+        if (SI->getMetadata("yuhu.slot.oop"))
+            Slot_Oops.push_back(SI);
       const Value *Addr = SI->getPointerOperand();
       const Value *Val = SI->getValueOperand();
       bool IntoObject = derivesFrom(Anchor, Addr);
@@ -1052,7 +1047,7 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   unsigned Total = 0, NoEsc = 0, ArgEsc = 0, GlobEsc = 0;
 
   // Collect NoEscape+primitive allocations for the M3 transform.
-  struct Candidate { Instruction *Anchor; uint64_t Size; };
+  struct Candidate { Instruction *Anchor; uint64_t Size; SmallVector<const StoreInst*, 32> SlotOops; bool OopSlotHasDifferentAllocas; };
   SmallVector<Candidate, 4> ScalarCandidates;
 
   for (Instruction &I : instructions(F)) {
@@ -1062,6 +1057,7 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     ++Total;
 
     uint64_t Size = 0;
+    SmallVector<const StoreInst*, 32> SlotOops;
     // M4.2: `!yuhu.new` now carries (size, klass_pool_idx).  Read size from
     // operand 0 and tolerate the legacy single-operand shape from older IR.
     if (Tag->getNumOperands() >= 1) {
@@ -1073,7 +1069,7 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
 
     const char *Reason = "n/a";
     bool HasRefField = false;
-    YuhuEscapeState St = classifyAllocation(&I, F.getDataLayout(), &F, Reason, HasRefField);
+    YuhuEscapeState St = classifyAllocation(&I, F.getDataLayout(), &F, Reason, HasRefField, SlotOops);
     switch (St) {
       case YuhuEscapeState::NoEscape:   ++NoEsc; break;
       case YuhuEscapeState::ArgEscape:  ++ArgEsc; break;
@@ -1095,16 +1091,34 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     }
 
     if (willReplace)
-      ScalarCandidates.push_back({&I, Size});
+      ScalarCandidates.push_back({&I, Size, SlotOops, false});
+  }
+
+  // If yuhu.slot.oop is derived from different allocas, then we shouldn't scalarize these oops.
+  for (unsigned Idx = 0; Idx < ScalarCandidates.size(); ++Idx) {
+      for (const StoreInst* SI : ScalarCandidates[Idx].SlotOops) {
+          for (unsigned NextIdx = Idx + 1; NextIdx < ScalarCandidates.size(); ++NextIdx) {
+              if (!llvm::is_contained(ScalarCandidates[NextIdx].SlotOops, SI))
+                  continue;
+              ScalarCandidates[Idx].OopSlotHasDifferentAllocas = true;
+              ScalarCandidates[NextIdx].OopSlotHasDifferentAllocas = true;
+          }
+      }
+  }
+
+  unsigned NumOfOopSlotHasDifferentAllocas = 0;
+  for (Candidate cand : ScalarCandidates) {
+      if (cand.OopSlotHasDifferentAllocas)
+          ++NumOfOopSlotHasDifferentAllocas;
   }
 
   if (YuhuTraceEscapeAnalysis && Total > 0) {
     errs() << "YuhuEscapeAnalysis: " << F.getName() << " summary: " << Total
-           << " allocation(s) = " << NoEsc << " NoEscape, " << ArgEsc
-           << " ArgEscape, " << GlobEsc << " GlobalEscape\n";
+           << " allocation(s) = " << NoEsc << " NoEscape" << " (OopSlotHasDifferentAllocas = "
+           << NumOfOopSlotHasDifferentAllocas << "), " << ArgEsc << " ArgEscape, " << GlobEsc << " GlobalEscape\n";
   }
 
-  if (ScalarCandidates.empty())
+  if (ScalarCandidates.empty() || NumOfOopSlotHasDifferentAllocas == ScalarCandidates.size())
     return PreservedAnalyses::all();
 
   // M3 scalar-replacement transform: rewrite each candidate from a heap
@@ -1113,8 +1127,8 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   // Idx keeps per-candidate IR dumps distinct when a method has several
   // scalarizable allocations (otherwise every dump overwrites the last).
   for (unsigned Idx = 0; Idx < ScalarCandidates.size(); ++Idx)
-    scalarReplace(ScalarCandidates[Idx].Anchor, ScalarCandidates[Idx].Size,
-                  F, Idx);
+      if (!ScalarCandidates[Idx].OopSlotHasDifferentAllocas)
+          scalarReplace(ScalarCandidates[Idx].Anchor, ScalarCandidates[Idx].Size, F, Idx);
 
   return PreservedAnalyses::none();
 }

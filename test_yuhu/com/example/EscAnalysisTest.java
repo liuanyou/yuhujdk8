@@ -850,6 +850,147 @@ public class EscAnalysisTest {
                + h1a + h1b + (bar(N) + h2v + h2w);
     }
 
+    static long noScalarizedForTwoAllocas(int N) {
+        long pad = 0;
+        int p0 = 0, p1 = 1, p2 = 2, p3 = 3;
+        int p4 = 4, p5 = 5, p6 = 6, p7 = 7;
+        for (int i = 0; i < N; i++) {
+            if ((p0 & 1)  != 0) p0 += i; else p0 ^= 0x5a;
+            if ((p1 & 2)  == 0) p1 += i; else p1 ^= 0x33;
+            if ((p2 & 4)  != 0) p2 += i; else p2 ^= 0x77;
+            if ((p3 & 1)  == 0) p3 += i; else p3 ^= 0x1f;
+            if ((p4 & 8)  != 0) p4 += i; else p4 ^= 0x2b;
+            if ((p5 & 16) == 0) p5 += i; else p5 ^= 0x4d;
+            if ((p6 & 32) != 0) p6 += i; else p6 ^= 0x6e;
+            if ((p7 & 64) == 0) p7 += i; else p7 ^= 0x9a;
+            pad += p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;
+        }
+
+        StackOnlyHolder h2 = null;
+        if (N % 2 == 0) {
+            h2 = new StackOnlyHolder(N ^ HBASE, N + 17L);
+        } else {
+            h2 = new StackOnlyHolder(N ^ HBASE, N + 17L);
+        }
+        pad += bar(N);                       // both objects live at this site
+        return pad + p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7 + h2.compute(N);
+    }
+
+    static long noScalarizedForTwoAllocasOracle(int N) {
+        long pad = 0;
+        int p0 = 0, p1 = 1, p2 = 2, p3 = 3;
+        int p4 = 4, p5 = 5, p6 = 6, p7 = 7;
+        for (int i = 0; i < N; i++) {
+            if ((p0 & 1)  != 0) p0 += i; else p0 ^= 0x5a;
+            if ((p1 & 2)  == 0) p1 += i; else p1 ^= 0x33;
+            if ((p2 & 4)  != 0) p2 += i; else p2 ^= 0x77;
+            if ((p3 & 1)  == 0) p3 += i; else p3 ^= 0x1f;
+            if ((p4 & 8)  != 0) p4 += i; else p4 ^= 0x2b;
+            if ((p5 & 16) == 0) p5 += i; else p5 ^= 0x4d;
+            if ((p6 & 32) != 0) p6 += i; else p6 ^= 0x6e;
+            if ((p7 & 64) == 0) p7 += i; else p7 ^= 0x9a;
+            pad += p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;
+        }
+        int h2v = N ^ HBASE;
+        long h2w = N + 17L;
+        pad += bar(N);            // mirrors the shared call site of the fixture
+        return pad + p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7 + (bar(N) + h2v + h2w);
+    }
+
+    static long scalarizedForTwoVarsWithSingleAlloca(int N) {
+        long pad = 0;
+        int p0 = 0, p1 = 1, p2 = 2, p3 = 3;
+        int p4 = 4, p5 = 5, p6 = 6, p7 = 7;
+        for (int i = 0; i < N; i++) {
+            if ((p0 & 1)  != 0) p0 += i; else p0 ^= 0x5a;
+            if ((p1 & 2)  == 0) p1 += i; else p1 ^= 0x33;
+            if ((p2 & 4)  != 0) p2 += i; else p2 ^= 0x77;
+            if ((p3 & 1)  == 0) p3 += i; else p3 ^= 0x1f;
+            if ((p4 & 8)  != 0) p4 += i; else p4 ^= 0x2b;
+            if ((p5 & 16) == 0) p5 += i; else p5 ^= 0x4d;
+            if ((p6 & 32) != 0) p6 += i; else p6 ^= 0x6e;
+            if ((p7 & 64) == 0) p7 += i; else p7 ^= 0x9a;
+            pad += p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;
+        }
+
+        StackOnlyHolder h2 = new StackOnlyHolder(N ^ HBASE, N + 17L);
+        pad += h2.compute(N);
+        StackOnlyHolder h3 = h2;
+        pad += h3.compute(N);
+        pad += bar(N);                       // both objects live at this site
+        return pad + p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;
+    }
+
+    static long scalarizedForTwoVarsWithSingleAllocaOracle(int N) {
+        long pad = 0;
+        int p0 = 0, p1 = 1, p2 = 2, p3 = 3;
+        int p4 = 4, p5 = 5, p6 = 6, p7 = 7;
+        for (int i = 0; i < N; i++) {
+            if ((p0 & 1)  != 0) p0 += i; else p0 ^= 0x5a;
+            if ((p1 & 2)  == 0) p1 += i; else p1 ^= 0x33;
+            if ((p2 & 4)  != 0) p2 += i; else p2 ^= 0x77;
+            if ((p3 & 1)  == 0) p3 += i; else p3 ^= 0x1f;
+            if ((p4 & 8)  != 0) p4 += i; else p4 ^= 0x2b;
+            if ((p5 & 16) == 0) p5 += i; else p5 ^= 0x4d;
+            if ((p6 & 32) != 0) p6 += i; else p6 ^= 0x6e;
+            if ((p7 & 64) == 0) p7 += i; else p7 ^= 0x9a;
+            pad += p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;
+        }
+        int h2v = N ^ HBASE;
+        long h2w = N + 17L;
+        pad += (bar(N) + h2v + h2w);
+        pad += (bar(N) + h2v + h2w);
+        pad += bar(N);            // mirrors the shared call site of the fixture
+        return pad + p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;
+    }
+
+    static long scalarizedForOopWithNoFields(int N) {
+        long pad = 0;
+        int p0 = 0, p1 = 1, p2 = 2, p3 = 3;
+        int p4 = 4, p5 = 5, p6 = 6, p7 = 7;
+        for (int i = 0; i < N; i++) {
+            if ((p0 & 1)  != 0) p0 += i; else p0 ^= 0x5a;
+            if ((p1 & 2)  == 0) p1 += i; else p1 ^= 0x33;
+            if ((p2 & 4)  != 0) p2 += i; else p2 ^= 0x77;
+            if ((p3 & 1)  == 0) p3 += i; else p3 ^= 0x1f;
+            if ((p4 & 8)  != 0) p4 += i; else p4 ^= 0x2b;
+            if ((p5 & 16) == 0) p5 += i; else p5 ^= 0x4d;
+            if ((p6 & 32) != 0) p6 += i; else p6 ^= 0x6e;
+            if ((p7 & 64) == 0) p7 += i; else p7 ^= 0x9a;
+            pad += p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;
+        }
+
+        StackOnlyHolder h2 = new StackOnlyHolder(N ^ HBASE, N + 17L);
+        Object o = new Object();
+        if (o != null) {
+            pad += h2.compute(N);
+        }
+        pad += bar(N);                       // both objects live at this site
+        return pad + p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;
+    }
+
+    static long scalarizedForOopWithNoFieldsOracle(int N) {
+        long pad = 0;
+        int p0 = 0, p1 = 1, p2 = 2, p3 = 3;
+        int p4 = 4, p5 = 5, p6 = 6, p7 = 7;
+        for (int i = 0; i < N; i++) {
+            if ((p0 & 1)  != 0) p0 += i; else p0 ^= 0x5a;
+            if ((p1 & 2)  == 0) p1 += i; else p1 ^= 0x33;
+            if ((p2 & 4)  != 0) p2 += i; else p2 ^= 0x77;
+            if ((p3 & 1)  == 0) p3 += i; else p3 ^= 0x1f;
+            if ((p4 & 8)  != 0) p4 += i; else p4 ^= 0x2b;
+            if ((p5 & 16) == 0) p5 += i; else p5 ^= 0x4d;
+            if ((p6 & 32) != 0) p6 += i; else p6 ^= 0x6e;
+            if ((p7 & 64) == 0) p7 += i; else p7 ^= 0x9a;
+            pad += p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;
+        }
+        int h2v = N ^ HBASE;
+        long h2w = N + 17L;
+        pad += (bar(N) + h2v + h2w);
+        pad += bar(N);            // mirrors the shared call site of the fixture
+        return pad + p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;
+    }
+
     // -------------------------------------------------------------------
     // exprStackAcrossCall runs only under -Dyuhu.exprAcrossCall=true (scenario
     // 13 of test_escape_analysis.sh), so the other scenarios keep their exact
@@ -911,6 +1052,12 @@ public class EscAnalysisTest {
             if (acrossCall) {
                 check("warm-acrossCall", exprStackAcrossCall(warmN),
                       exprStackAcrossCallOracle(warmN));
+                check("warm-noScalarized", noScalarizedForTwoAllocas(warmN),
+                      noScalarizedForTwoAllocasOracle(warmN));
+                check("warm-scalarizedForTwoVarsWithSingleAlloca", scalarizedForTwoVarsWithSingleAlloca(warmN),
+                      scalarizedForTwoVarsWithSingleAllocaOracle(warmN));
+                check("warm-scalarizedForOopWithNoFields", scalarizedForOopWithNoFields(warmN),
+                      scalarizedForOopWithNoFieldsOracle(warmN));
             }
         }
 
@@ -940,6 +1087,12 @@ public class EscAnalysisTest {
             if (acrossCall) {
                 check("big-acrossCall", exprStackAcrossCall(bigN),
                       exprStackAcrossCallOracle(bigN));
+                check("warm-noScalarized", noScalarizedForTwoAllocas(warmN),
+                      noScalarizedForTwoAllocasOracle(warmN));
+                check("warm-scalarizedForTwoVarsWithSingleAlloca", scalarizedForTwoVarsWithSingleAlloca(warmN),
+                      scalarizedForTwoVarsWithSingleAllocaOracle(warmN));
+                check("warm-scalarizedForOopWithNoFields", scalarizedForOopWithNoFields(warmN),
+                      scalarizedForOopWithNoFieldsOracle(warmN));
             }
         }
 
