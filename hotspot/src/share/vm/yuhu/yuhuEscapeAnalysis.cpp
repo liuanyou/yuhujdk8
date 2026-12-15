@@ -157,8 +157,10 @@ static bool readIntMetadataOp(const llvm::Instruction *I, const char *Tag,
 
 YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &DL,
                                    const Function *F, const char *&Reason,
-                                   bool &Out_HasRefField, SmallVector<const StoreInst*, 32> &Slot_Oops) {
+                                   bool &Out_HasRefField, bool &Out_HasVolatileField,
+                                   SmallVector<const StoreInst*, 32> &Slot_Oops) {
   Out_HasRefField = false;
+  Out_HasVolatileField = false;
   SmallVector<const User *, 32> Work;
   for (const User *U : Anchor->users())
     Work.push_back(U);
@@ -227,9 +229,30 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
       }
       // A store whose address derives from the anchor writes INTO our object:
       // local.  (A self-referential field store stays local too.)
-      if (IntoObject && Val->getType()->isPointerTy() &&
-          Val->getType()->getPointerAddressSpace() == 1)
-        Out_HasRefField = true;
+      if (IntoObject) {
+        // Reference field: either a full addrspace(1) pointer, or a value the
+        // write-barrier path tagged as a compressed narrowOop.  Under
+        // UseCompressedOops a reference field is an i32 store that is
+        // type-indistinguishable from an int field copy, so the pointer check
+        // alone misses it; YuhuNarrowOopInvariant::mark_store tags exactly
+        // those stores (see yuhuBlock.cpp do_field_access).  Either way the
+        // field is GC-traceable, so the object is outside M3's primitive-only
+        // transform (M4 territory) and must not be scalar-replaced.
+        bool is_ref = (Val->getType()->isPointerTy() &&
+                       Val->getType()->getPointerAddressSpace() == 1) ||
+                      SI->getMetadata("yuhu.narrow_oop_store") != nullptr;
+        if (is_ref)
+          Out_HasRefField = true;
+        // Volatile field write: SROA refuses to promote an alloca that has
+        // volatile accesses (it must preserve the observable memory traffic --
+        // see llvm SROA.cpp handleLoadOrStore / isVectorPromotionViableForPointer,
+        // where a volatile load/store makes the slice unsplittable and blocks
+        // scalarization).  The addrspace(1) scalar alloca would then survive
+        // the ADCE/SROA/DSE/SimplifyCFG group into RS4GC, whose
+        // findBaseDefiningValue has no AllocaInst case, so don't scalarize.
+        if (SI->isVolatile())
+          Out_HasVolatileField = true;
+      }
       continue;
     }
 
@@ -1069,7 +1092,8 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
 
     const char *Reason = "n/a";
     bool HasRefField = false;
-    YuhuEscapeState St = classifyAllocation(&I, F.getDataLayout(), &F, Reason, HasRefField, SlotOops);
+    bool HasVolatileField = false;
+    YuhuEscapeState St = classifyAllocation(&I, F.getDataLayout(), &F, Reason, HasRefField, HasVolatileField, SlotOops);
     switch (St) {
       case YuhuEscapeState::NoEscape:   ++NoEsc; break;
       case YuhuEscapeState::ArgEscape:  ++ArgEsc; break;
@@ -1078,13 +1102,17 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
 
     bool primitiveOnly = !HasRefField;
     bool willReplace = YuhuScalarReplacement && St == YuhuEscapeState::NoEscape &&
-                       primitiveOnly && isSROAPromotable(&I);
+                       primitiveOnly && !HasVolatileField && isSROAPromotable(&I);
 
     if (YuhuTraceEscapeAnalysis) {
       errs() << "YuhuEscapeAnalysis: " << F.getName() << "  alloc size=" << Size
              << " -> " << escapeStateName(St);
       if (willReplace)
         errs() << "  (primitive-only, scalar-replaced)";
+      else if (St == YuhuEscapeState::NoEscape && !primitiveOnly)
+        errs() << "  (has reference field, not scalarized)";
+      else if (St == YuhuEscapeState::NoEscape && HasVolatileField)
+        errs() << "  (volatile field, not SROA-promotable)";
       else
         errs() << "  (" << Reason << ")";
       errs() << "\n";
