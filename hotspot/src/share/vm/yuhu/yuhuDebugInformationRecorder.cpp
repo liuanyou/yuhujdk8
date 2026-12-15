@@ -1038,7 +1038,8 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                     for (int j = 0; j < bundle->num_monitors; ++j) {
                         int monitor_object_offset_in_bytes = (adjust_words + frame_entry->stack_words + (max_monitors - j - 1) * 2 + 1) * wordSize;
                         if (YuhuTraceOffset && YuhuStackMapFile != NULL) {
-                            YUHU_STACK_MAP_LOG("[StackMap] monitor_object_offset_in_bytes: %d", monitor_object_offset_in_bytes);
+                            YUHU_STACK_MAP_LOG("[StackMap] statepoint=%llu j=%d monitor_object_offset_in_bytes: %d", (unsigned long long)bundle->statepoint_id,
+                                               j, monitor_object_offset_in_bytes);
                         }
                         oopmap->set_oop(YuhuStack::slot2reg(monitor_object_offset_in_bytes >> LogBytesPerWord));
                     }
@@ -1186,6 +1187,10 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                                 }
                                 if (scopeValue == NULL) {
                                     scopeValue = new LocationValue(Location::new_stk_loc(Location::oop, local_offset_in_bytes));
+                                    if (YuhuTraceOffset && YuhuStackMapFile != NULL) {
+                                        YUHU_STACK_MAP_LOG("[StackMap] statepoint=%llu j=%d local_offset_in_bytes: %d", (unsigned long long)bundle->statepoint_id,
+                                                           j, local_offset_in_bytes);
+                                    }
                                 }
                                 locals->append(scopeValue);
                             }
@@ -1254,6 +1259,10 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                                 }
                                 if (scopeValue == NULL) {
                                     scopeValue = new LocationValue(Location::new_stk_loc(Location::oop, express_stack_offset_in_bytes));
+                                    if (YuhuTraceOffset && YuhuStackMapFile != NULL) {
+                                        YUHU_STACK_MAP_LOG("[StackMap] statepoint=%llu j=%d express_stack_offset_in_bytes: %d", (unsigned long long)bundle->statepoint_id,
+                                                           j, express_stack_offset_in_bytes);
+                                    }
                                 }
                                 expressions->append(scopeValue);
                             }
