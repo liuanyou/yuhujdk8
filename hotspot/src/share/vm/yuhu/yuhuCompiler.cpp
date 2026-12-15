@@ -1556,7 +1556,18 @@ void YuhuCompiler::compile_method(ciEnv*    env,
   // runs later from inside the ORC materialization callback, when ciEnv is
   // gone -- can decide whether to apply tier-6-only loop optimizations.
   // CompLevel_yuhu_optimized = 6 (globalDefinitions.hpp).
-  function->getParent()->addModuleFlag(
+  //
+  // setModuleFlag (not addModuleFlag): this thread's llvm::Module is created
+  // once in YuhuContext and reused for every subsequent compile_method, and
+  // LLVM's addModuleFlag is a pure append -- the Override behavior tag only
+  // guides the LINKER across two different modules, it does not replace an
+  // existing entry inside one module (llvm/lib/IR/Module.cpp:377-384).
+  // Repeated addModuleFlag calls therefore pile up hundreds of duplicate
+  // "yuhu-comp-level" entries and trip the module-flags uniqueness check in
+  // llvm::verifyModule (llvm/lib/IR/Verifier.cpp:1856-1861, which exempts
+  // only Require, not Override).  setModuleFlag does the replace-if-present
+  // we always meant here (llvm/lib/IR/Module.cpp:403-414).
+  function->getParent()->setModuleFlag(
       llvm::Module::Override,
       "yuhu-comp-level",
       (uint32_t)env->comp_level());
