@@ -523,6 +523,25 @@ void YuhuTopLevelBlock::check_pending_exception(int action, YuhuState* throw_sta
 
   builder()->SetInsertPoint(exception);
   YuhuState *saved_state = current_state()->copy();
+
+  // The operation that just ran did not complete normally, so anything its
+  // cache_after_* helper pushed onto the virtual expression stack describes a
+  // register that was never written: the callee's return value for a Java call
+  // (do_call) or the inlinee's result for a Path B inline call
+  // (do_llvm_inline_call).  Left on the stack, the decache reached below spills
+  // that value into the nominal frame slot for it and register_deopt_bundle
+  // records the slot as T_OBJECT, so the resulting OopMap claims a GC root
+  // holding garbage.  Trim the exception edge back to the state captured before
+  // the call so it describes the frame as it stood at the throwing bytecode,
+  // which is also the shape of the bundle recorded at the call site itself.
+  // saved_state was taken first, so the no_exception continuation still owns the
+  // real cached value.  The only other caller, call_vm, reaches here through
+  // cache_after_VM_call(), which caches no result, so the depth test trims
+  // nothing at that site.
+  while (throw_state != NULL && xstack_depth() > throw_state->stack_depth()) {
+    pop();
+  }
+
   if (action & EAM_MONITOR_FUDGE) {
     // The top monitor is marked live, but the exception was thrown
     // while setting it up so we need to mark it dead before we enter
@@ -532,8 +551,9 @@ void YuhuTopLevelBlock::check_pending_exception(int action, YuhuState* throw_sta
   }
   clear_pending_exception();
   // throw_state is the caller's pre-call frame (captured before the result
-  // was cached); it is what a re-executing deopt must describe, not the
-  // post-call state this block currently holds.
+  // was cached); it is what a re-executing deopt must describe.  The live
+  // state was trimmed to that stack depth above, so the two now agree and
+  // the bundle emitted from here carries no phantom result.
   handle_exception(pending_exception, action, throw_state);
   set_current_state(saved_state);
 
