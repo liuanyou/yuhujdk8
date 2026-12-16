@@ -51,6 +51,7 @@
 
 #include <string>
 #include <system_error>
+#include <utility>
 
 using namespace llvm;
 
@@ -69,13 +70,21 @@ const char *escapeStateName(YuhuEscapeState S) {
 // getelementptr / bitcast / addrspacecast / ptr<->int casts.  Such values carry
 // the same object identity as Base, so they do not by themselves constitute an
 // escape; only what their USERS do matters.
-bool derivesFrom(const Value *Base, const Value *V) {
+//
+// `Extra` optionally holds additional roots: values that denote the same object
+// without being reachable by address arithmetic from Base -- the frame-slot
+// reloads the escape walk crossed (see Aliases in classifyAllocation).  Without
+// them a putfield of a reloaded object reads as an integer store: the narrowOop
+// encode of the reload is the encode's operand, and the load underneath it is not
+// a derivation step, so the storing side would look unrelated to the object.
+bool derivesFrom(const Value *Base, const Value *V,
+                 const DenseSet<const Value *> *Extra = nullptr) {
   SmallVector<const Value *, 16> Work;
   Work.push_back(V);
   DenseSet<const Value *> Seen;
   while (!Work.empty()) {
     const Value *Cur = Work.pop_back_val();
-    if (Cur == Base)
+    if (Cur == Base || (Extra && Extra->count(Cur)))
       return true;
     if (!Seen.insert(Cur).second)
       continue;
@@ -139,6 +148,81 @@ bool asFrameSlot(const Value *Addr, const llvm::DataLayout &DL,
   return false;
 }
 
+// Every frame-slot access in the function, indexed by (frame alloca base,
+// constant byte offset).  The classifier needs the *loads* to cross the
+// store -> load hop that Yuhu's frame materialization creates -- a Path B
+// inlinee's result is written to its return slot by handle_return and read back
+// at the unified exit block, and that reload is not a user of the allocation
+// anchor, so a pure use-graph walk cannot see the consumer -- and the *stores*
+// to prove that a reloaded slot cannot hold anybody else's value.
+//
+// Keyed on the (base, offset) pair and never on a value name: all of a scope's
+// slots hang off that scope's single %extended_sp alloca (YuhuStack::slot_addr),
+// which AlwaysInliner merges into the caller function, so the pair identifies a
+// physical slot while its name does not (later passes rename or drop the slot
+// GEP's name entirely when the access needs a cast).
+struct SlotAccesses {
+  SmallVector<LoadInst *, 4> Loads;
+  SmallVector<StoreInst *, 4> Stores;
+};
+using SlotIndex = DenseMap<std::pair<const Value *, int64_t>, SlotAccesses>;
+
+SlotIndex buildSlotIndex(Function &F, const llvm::DataLayout &DL) {
+  SlotIndex Index;
+  for (BasicBlock &BB : F) {
+    // llvm::-qualified: HotSpot declares its own global ::Instruction.
+    for (llvm::Instruction &I : BB) {
+      const Value *Ptr;
+      if (const auto *LI = dyn_cast<LoadInst>(&I))
+        Ptr = LI->getPointerOperand();
+      else if (const auto *SI = dyn_cast<StoreInst>(&I))
+        Ptr = SI->getPointerOperand();
+      else
+        continue;
+      const Value *Base;
+      int64_t Off;
+      if (!asFrameSlot(Ptr, DL, Base, Off))
+        continue;
+      SlotAccesses &Acc = Index[std::make_pair(Base, Off)];
+      if (const auto *LI = dyn_cast<LoadInst>(&I))
+        Acc.Loads.push_back(cast<LoadInst>(&I));
+      else
+        Acc.Stores.push_back(cast<StoreInst>(&I));
+    }
+  }
+  return Index;
+}
+
+// What the classifier learned about frame slots a candidate was spilled into and
+// *read back out of*.  Such a slot is a handoff: the object's fate is decided on
+// the far side of the load, so the walk has to cross the hop and the transform
+// has to give the reader something that still denotes the object.
+struct SlotHandoff {
+  // Reloads the walk joined (`Aliases` in classifyAllocation).  scalarReplace
+  // forwards each one's uses to the stack object, which is both what the reader
+  // needs and what makes the slot store unreadable -- letting step 6 nullify it,
+  // keeping the alloca's address out of memory (so SROA can still promote it and
+  // RS4GC cannot mistake the reloaded pointer for an oop).
+  SmallVector<LoadInst *, 8> Reloads;
+  // A reloaded slot that can also hold a value which is neither this anchor (nor a
+  // derivation/alias of it) nor a null constant -- some other object reusing the
+  // same physical slot, or a raw integer written there (the return slot's other
+  // life as the PC slot).  The reload is then not attributable to this object, so
+  // nothing may be forwarded through it.  Refuse the candidate.
+  bool ForeignIncomer = false;
+  // A reload flows into a phi / select that merges it with a value from outside
+  // this object.  Forwarding would replace that other value with the stack object
+  // on the merge's other incoming edge.  Refuse the candidate.
+  bool ReloadMerge = false;
+  // A reload is passed to a call.  Forwarding would hand the stack object's address
+  // to code this pass cannot see inside: SROA must then keep the alloca alive, and
+  // the callee's oop-typed argument becomes a GC-visible pointer to a stack slot --
+  // the same reason isSROAPromotable rejects an anchor used by a call directly.
+  bool ReloadCallArg = false;
+  // Informational: at least one reload was followed (used by the trace output).
+  bool FollowedReload = false;
+};
+
 // Walk the anchor's use graph.  Returns NoEscape if the object stays fully
 // confined, ArgEscape if it is only ever handed to a call, and GlobalEscape as
 // soon as any leak is seen.  Reason names the first decisive escape.
@@ -155,10 +239,31 @@ bool asFrameSlot(const Value *Addr, const llvm::DataLayout &DL,
 static bool readIntMetadataOp(const llvm::Instruction *I, const char *Tag,
                               unsigned Op, jint &Out);
 
+// Reloads the walk joined are handed to the transform in SlotHandoff, whichever
+// channel wrote the slot: a deopt/GC home (`yuhu.slot.oop`, stamped by
+// YuhuDecacher::process_stack_slot / process_local_slot and read back by
+// YuhuCacher::read_value_from_frame after the call), the per-scope return slot
+// (`yuhu.return.slot`), or the untagged oop_tmp pair.  A home's reload needs the
+// same forwarding as any other reader -- and it does not conflict with the home
+// being nullified below, because null is a legal value for the OopMap claim and
+// the recorder rebuilds a scalar home from its mirrors, which is already the
+// contract for a home nobody re-reads.
+//
+// Every frame-slot store must belong to a named channel, and its tag says what may
+// be done with it: `yuhu.slot.oop` is a registered home (forward any reload, then
+// nullify); `yuhu.return.slot` and `yuhu.inlinee.arg.slot` (a Path B inlinee's
+// parameter binding, YuhuInlineEntryCacher::process_local_slot) are handoffs that
+// make no claim on the recorder (forward any reload, then nullify);
+// `yuhu.monitor.slot` (YuhuTopLevelBlock::acquire_lock's BasicObjectLock) is
+// neither -- its reader is the runtime, so the object behind it is kept as a spill
+// for the runtime-call post-pass and never rewritten.  A frame-slot store with no
+// tag at all stays refused, so a newly-added writer trips a compile-time reason
+// instead of silently shipping a null.
 YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &DL,
                                    const Function *F, const char *&Reason,
                                    bool &Out_HasRefField, bool &Out_HasVolatileField,
-                                   SmallVector<const StoreInst*, 32> &Slot_Oops) {
+                                   SmallVector<const StoreInst*, 32> &Slot_Oops,
+                                   const SlotIndex &Slots, SlotHandoff &Out_Handoff) {
   Out_HasRefField = false;
   Out_HasVolatileField = false;
   SmallVector<const User *, 32> Work;
@@ -167,10 +272,22 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
 
   DenseSet<const Value *> Visited;
   // Frame slots the object (or a derivation of it) was spilled into, keyed by
-  // alloca base + constant byte offset.  A load from a recorded slot yields
-  // the object again, so its users must join the walk: without this, a
-  // spill -> reload -> putstatic publish would read as a false NoEscape.
+  // alloca base + constant byte offset.  The decacher stamps its deopt/GC homes
+  // with `yuhu.slot.oop`; a slot store without that tag used to be refused, because
+  // the walk cannot see a load rooted at the frame alloca (it is not a user of the
+  // anchor) and would have to trust that nobody reads the slot back.  The
+  // function-wide slot index removes that guesswork: a slot with a reload is
+  // followed through the reload, a slot with neither a reload nor a home tag is
+  // still refused, and the post-pass below catches a runtime call that reads the
+  // oop out of the frame.
   SmallDenseMap<const Value *, SmallDenseSet<int64_t, 4>, 4> SpilledSlots;
+  // Values that denote this object without being the anchor: the anchor itself
+  // plus every reload this walk crossed.  A spill -> reload -> spill chain (an
+  // inlinee return slot handing the result to a caller local that is then spilled
+  // again) is only visible end-to-end if the reloaded pointer still counts as the
+  // object at the next store; scalarReplace forwards exactly this set.
+  DenseSet<const Value *> Aliases;
+  Aliases.insert(Anchor);
   bool SawCallArg = false;
 
   while (!Work.empty()) {
@@ -213,15 +330,128 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
             Slot_Oops.push_back(SI);
       const Value *Addr = SI->getPointerOperand();
       const Value *Val = SI->getValueOperand();
-      bool IntoObject = derivesFrom(Anchor, Addr);
-      bool ValIsObject = (Val == Anchor) || derivesFrom(Anchor, Val);
+      bool IntoObject = derivesFrom(Anchor, Addr, &Aliases);
+      bool ValIsObject = (Val == Anchor) || derivesFrom(Anchor, Val, &Aliases) ||
+                         Aliases.count(Val);
       if (ValIsObject && !IntoObject) {
         const Value *SlotBase;
         int64_t SlotOff;
         if (asFrameSlot(Addr, DL, SlotBase, SlotOff)) {
-          // Decache spill into the method's own frame slot: same-method, dies
-          // with the frame.  Record it so reloads are followed (see above).
           SpilledSlots[SlotBase].insert(SlotOff);
+          if (SI->getMetadata("yuhu.monitor.slot")) {
+            // YuhuTopLevelBlock::acquire_lock's BasicObjectLock slot.  Its readers
+            // are outside the IR -- the runtime stub dereferences lock->obj() and
+            // the recorder describes this location as a monitor oop -- so it is
+            // neither a forwardable handoff nor a home the recorder can rebuild:
+            // keep the recorded spill and let the runtime-call post-pass below grade
+            // the candidate (monitorenter receives the adjacent BasicObjectLock
+            // address, so the object lands on ArgEscape and step 6 never runs).  If
+            // the slot also carries an IR reload, forwarding would have to rewrite a
+            // location the runtime still needs filled, so refuse rather than guess.
+            auto Mit = Slots.find(std::make_pair(SlotBase, SlotOff));
+            if (Mit != Slots.end() && !Mit->second.Loads.empty()) {
+              Reason = "object held by a frame monitor slot";
+              return YuhuEscapeState::GlobalEscape;
+            }
+            continue;
+          }
+          const bool TaggedHome = SI->getMetadata("yuhu.slot.oop") != nullptr;
+          auto It = Slots.find(std::make_pair(SlotBase, SlotOff));
+          if (It != Slots.end() && !It->second.Loads.empty()) {
+            // Something loads this slot back, so the store is a handoff rather
+            // than a one-way spill: the per-scope return slot written by
+            // YuhuTopLevelBlock::handle_return, and a decache home that
+            // YuhuCacher::read_value_from_frame refreshes after the call, are both
+            // live shapes.  Cross the hop:
+            // join each reload with the object (Aliases) and walk its readers, so a
+            // putfield, a real call or a `ret` on the far side escapes exactly as if
+            // the value had travelled through SSA, while a value that stays
+            // confined stays NoEscape -- the `B b = B.nextFooB(); b.readField()`
+            // factory idiom that judging the store by its producer tag would have
+            // had to give up on.  Each reload is also recorded for scalarReplace,
+            // which forwards it to the stack object; without that forwarding the
+            // reader would take delivery of step 6's null.
+            Out_Handoff.FollowedReload = true;
+            for (LoadInst *RL : It->second.Loads) {
+              // The slot must not be able to hold a third value: if it can, the
+              // reload does not necessarily yield this object, and neither the
+              // verdict reached through it nor a forwarding of it is ours.
+              for (const StoreInst *OS : It->second.Stores) {
+                const Value *OV = OS->getValueOperand();
+                if (OV == Anchor || derivesFrom(Anchor, OV, &Aliases) ||
+                    Aliases.count(OV) || isa<ConstantPointerNull>(OV))
+                  continue;
+                Out_Handoff.ForeignIncomer = true;
+              }
+              for (const User *RU : RL->users()) {
+                // A reload merged with a foreign value in a phi / select, or handed
+                // to a call, cannot be forwarded (see SlotHandoff).
+                if (const auto *PN = dyn_cast<PHINode>(RU)) {
+                  for (unsigned Op = 0, N = PN->getNumIncomingValues();
+                       Op < N; ++Op) {
+                    const Value *IV = PN->getIncomingValue(Op);
+                    if (IV == RL || derivesFrom(Anchor, IV, &Aliases) ||
+                        Aliases.count(IV) || isa<ConstantPointerNull>(IV))
+                      continue;
+                    Out_Handoff.ReloadMerge = true;
+                  }
+                } else if (const auto *SEL = dyn_cast<SelectInst>(RU)) {
+                  if (SEL->getTrueValue() != RL &&
+                      !derivesFrom(Anchor, SEL->getTrueValue(), &Aliases) &&
+                      !Aliases.count(SEL->getTrueValue()) &&
+                      !isa<ConstantPointerNull>(SEL->getTrueValue()))
+                    Out_Handoff.ReloadMerge = true;
+                  if (SEL->getFalseValue() != RL &&
+                      !derivesFrom(Anchor, SEL->getFalseValue(), &Aliases) &&
+                      !Aliases.count(SEL->getFalseValue()) &&
+                      !isa<ConstantPointerNull>(SEL->getFalseValue()))
+                    Out_Handoff.ReloadMerge = true;
+                }
+                if (isa<CallBase>(RU))
+                  Out_Handoff.ReloadCallArg = true;
+                // Enqueue the reader's users directly rather than pushing the load
+                // and letting the LoadInst branch pick it up: worklist order is not
+                // producer-first, so the reload may already be in Visited from a
+                // visit that predates this recording -- and a silently skipped
+                // reload hides whatever the far side does with the object.
+                Work.push_back(RU);
+              }
+              Out_Handoff.Reloads.push_back(RL);
+              Aliases.insert(RL);
+            }
+            continue;
+          }
+          if (SI->getMetadata("yuhu.return.slot"))
+            // Tagged as a handoff but nothing reads the slot back: the result is
+            // dead on this path (a caller that discards the value, or a path the
+            // pending-exception check diverts away before the exit block).  No
+            // reader exists, so rewriting the slot cannot be observed -- treat it
+            // as the degenerate spill it turns into.
+            continue;
+          if (SI->getMetadata("yuhu.inlinee.arg.slot"))
+            // A Path B inlinee's entry binding of a parameter slot
+            // (YuhuInlineEntryCacher::process_local_slot).  After flattening this is
+            // a plain store of the caller's value into the inlinee's frame, written
+            // for frame fidelity, and nothing reads it: the cached YuhuValue keeps
+            // the SSA value (YuhuCacher::process_local_slot early-returns on a live
+            // generic_value), and the slot's deopt/GC consumer is the sibling
+            // `yuhu.slot.oop` store that YuhuDecacher writes for this same offset at
+            // the inlinee's first call -- which the branch above already handled when
+            // a reload exists.  Same treatment as a dead return slot.  Note it is
+            // recorded in SpilledSlots above, exactly as an ordinary spill is, so the
+            // runtime-call post-pass still sees any helper that reaches it.
+            continue;
+          // Any other frame-slot store must be a deopt/GC home the decacher
+          // stamped (`yuhu.slot.oop`) and that scalarReplace registers with the
+          // recorder.  An untagged, unreloaded slot store is a channel nobody can
+          // rebuild once the allocation is gone; step 6 would rewrite it to null
+          // and whatever reads the slot would silently see a null oop.
+          if (!TaggedHome) {
+            Reason = "spilled to an unregistered frame slot";
+            return YuhuEscapeState::GlobalEscape;
+          }
+          // Decache spill into the method's own frame slot: same-method, dies
+          // with the frame, reconstructible from the registered home.
           continue;
         }
         Reason = "stored as a value into foreign memory";
@@ -302,7 +532,7 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
       // are not direct users of the anchor -- it is caught by the post-pass
       // below.
       for (const Value *A : CB->args()) {
-        if (A == Anchor || derivesFrom(Anchor, A)) {
+        if (A == Anchor || derivesFrom(Anchor, A, &Aliases) || Aliases.count(A)) {
           SawCallArg = true;
           break;
         }
@@ -399,11 +629,19 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
 //     candidate, and a whole-function scan would strip a non-scalarized
 //     sibling's allocation code too, leaving its anchor to load a never-written
 //     thread->vm_result (null) and fault on the first putfield.
+//   - Reloads the classifier crossed (SlotHandoff.Reloads) are RAUW'd to the alloca
+//     in step 1b, so a consumer that received the object through a frame slot keeps
+//     denoting it after the allocation disappears; that also leaves the slot store
+//     with no reader, which is what makes the nullification below legal for it.
 //   - Subsequent ADCE+SROA+DSE+SimplifyCFG clean up the dead allocation code.
 //
-// Safety: the caller guarantees the anchor is NoEscape and primitive-only.
+// Safety: the caller guarantees the anchor is NoEscape and primitive-only, and
+// passes the frame-slot reloads the classifier crossed (see SlotHandoff).
 // NoEscape means: no return, no call-arg leak, no foreign store, no
-// exception-handler reach.  Primitive-only means: every own-field store
+// exception-handler reach -- and none of those on the far side of a frame-slot
+// handoff either, because the walk followed the reload and step 1b forwards it to
+// the alloca, so the consumer still denotes the object while nobody is left to
+// read step 6's null.  Primitive-only means: every own-field store
 // writes a non-pointer value (i32/i64/float/double/etc), so the GC does not
 // need to trace any field of the object.  Together these ensure the object
 // is invisible to both the caller (no escape) and the collector (no oop
@@ -603,7 +841,8 @@ static bool readIntMetadataOp(const llvm::Instruction *I, const char *Tag,
   return false;
 }
 
-static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Function &F, unsigned Idx) {
+static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Function &F, unsigned Idx,
+                          const SlotHandoff &Handoff) {
   LLVMContext &Ctx = F.getContext();
   llvm::Type *Int8Ty = llvm::Type::getInt8Ty(Ctx);
   llvm::PointerType *AS1 = llvm::cast<llvm::PointerType>(Anchor->getType());  // addrspace(1)
@@ -673,6 +912,24 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
   // with the AS1 alloca directly.  No addrspacecast needed.
   Anchor->replaceAllUsesWith(Alloca);
   dump_stage("post_step1");
+
+  // 1b. Forward the frame-slot reloads the classifier crossed.  A Path B inlinee
+  //     hands its result over in memory: handle_return stores it into the scope's
+  //     return slot and the flattened caller's exit block loads it back.  That
+  //     load is rooted at the caller's %extended_sp alloca, so it is not a user of
+  //     the anchor and step 1 cannot reach it -- left alone, the caller would read
+  //     the null step 6 installs below.  Rewrite every such reader to the stack
+  //     object instead.  Two consequences matter: the reload's uses join the rest
+  //     of the transform like any other anchor-derived chain (home stores, field
+  //     accesses, null checks), and no reader of the slot survives -- so step 6's
+  //     nullification leaves the alloca's address out of memory, which is what
+  //     keeps SROA able to promote the object and stops RS4GC (which treats a load
+  //     as its own GC base, see yuhuRewriteStatepointsForGC.cpp
+  //     findBaseDefiningValue) from relocating a stack address as an oop.
+  for (llvm::LoadInst *RL : Handoff.Reloads)
+    if (!RL->use_empty())
+      RL->replaceAllUsesWith(Alloca);
+  dump_stage("post_step1b");
 
     // collect metadata values of yuhu.local.oop and yuhu.stack.oop tags
     YuhuDebugInformationRecorder *recorder = YuhuDebugInformationRecorder::get();
@@ -884,8 +1141,27 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
     llvm::SmallVector<llvm::ICmpInst *, 4> NullChecks;
     for (llvm::User *U : Alloca->users()) {
       if (auto *SI = llvm::dyn_cast<llvm::StoreInst>(U)) {
-        if (SI->getValueOperand() == Alloca)
+        if (SI->getValueOperand() == Alloca) {
+          // Tripwire for the invariant classifyAllocation enforces: the only
+          // frame-slot stores of a replaced object are decache homes the recorder
+          // was told about (`yuhu.slot.oop`, attached before step 1), handoff slots
+          // (`yuhu.return.slot`) or inlinee parameter bindings
+          // (`yuhu.inlinee.arg.slot`), and in every one of those cases step 1b
+          // forwarded each reload of the slot to the alloca; either way nothing reads
+          // the nullified value.  A reloaded slot that a foreign value can reach, that
+          // merges into a phi, or whose reload reaches a call or the outer `ret` makes
+          // the driver refuse the candidate instead.  Monitor slots
+          // (`yuhu.monitor.slot`) are deliberately NOT on this list: the runtime reads
+          // the lockee back out of that frame location, so a locked object must never
+          // be scalarized.  Tripping here means a new slot-writing channel appeared:
+          // say so at compile time instead of shipping a silently
+          // null-returning factory.
+          assert(SI->getMetadata("yuhu.slot.oop") ||
+                 SI->getMetadata("yuhu.return.slot") ||
+                 SI->getMetadata("yuhu.inlinee.arg.slot"),
+                 "scalar-replaced object spilled to an unregistered frame slot");
           ValStores.push_back(SI);
+        }
       } else if (auto *IC = llvm::dyn_cast<llvm::ICmpInst>(U)) {
         NullChecks.push_back(IC);
       }
@@ -1070,8 +1346,13 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   unsigned Total = 0, NoEsc = 0, ArgEsc = 0, GlobEsc = 0;
 
   // Collect NoEscape+primitive allocations for the M3 transform.
-  struct Candidate { Instruction *Anchor; uint64_t Size; SmallVector<const StoreInst*, 32> SlotOops; bool OopSlotHasDifferentAllocas; };
+  struct Candidate { Instruction *Anchor; uint64_t Size; SmallVector<const StoreInst*, 32> SlotOops; bool OopSlotHasDifferentAllocas; SlotHandoff Handoff; };
   SmallVector<Candidate, 4> ScalarCandidates;
+
+  // Map of every frame-slot load/store in this (post-inlining) function, so the
+  // walk can cross a spill -> reload hop instead of having to guess whether
+  // anybody reads a slot back.
+  const SlotIndex Slots = buildSlotIndex(F, F.getDataLayout());
 
   for (Instruction &I : instructions(F)) {
     MDNode *Tag = I.getMetadata("yuhu.new");
@@ -1081,6 +1362,7 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
 
     uint64_t Size = 0;
     SmallVector<const StoreInst*, 32> SlotOops;
+    SlotHandoff Handoff;
     // M4.2: `!yuhu.new` now carries (size, klass_pool_idx).  Read size from
     // operand 0 and tolerate the legacy single-operand shape from older IR.
     if (Tag->getNumOperands() >= 1) {
@@ -1093,7 +1375,21 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     const char *Reason = "n/a";
     bool HasRefField = false;
     bool HasVolatileField = false;
-    YuhuEscapeState St = classifyAllocation(&I, F.getDataLayout(), &F, Reason, HasRefField, HasVolatileField, SlotOops);
+    YuhuEscapeState St = classifyAllocation(&I, F.getDataLayout(), &F, Reason, HasRefField, HasVolatileField, SlotOops, Slots, Handoff);
+    // A handoff the transform cannot honor has no sound rewriting: nullifying the
+    // store breaks the reader, forwarding breaks whatever else shares the slot or
+    // receives the pointer.  A reload that is exclusive to this object is fine --
+    // step 1b forwards it -- whether or not the slot is also a registered home.
+    if (St != YuhuEscapeState::GlobalEscape &&
+        (Handoff.ForeignIncomer || Handoff.ReloadMerge || Handoff.ReloadCallArg)) {
+      St = YuhuEscapeState::GlobalEscape;
+      if (Handoff.ForeignIncomer)
+        Reason = "frame handoff slot also holds a foreign value";
+      else if (Handoff.ReloadMerge)
+        Reason = "frame handoff reload merged with a foreign value";
+      else
+        Reason = "frame handoff reload passed to a call";
+    }
     switch (St) {
       case YuhuEscapeState::NoEscape:   ++NoEsc; break;
       case YuhuEscapeState::ArgEscape:  ++ArgEsc; break;
@@ -1108,7 +1404,8 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
       errs() << "YuhuEscapeAnalysis: " << F.getName() << "  alloc size=" << Size
              << " -> " << escapeStateName(St);
       if (willReplace)
-        errs() << "  (primitive-only, scalar-replaced)";
+        errs() << "  (primitive-only, scalar-replaced"
+               << (Handoff.FollowedReload ? ", via frame handoff" : "") << ")";
       else if (St == YuhuEscapeState::NoEscape && !primitiveOnly)
         errs() << "  (has reference field, not scalarized)";
       else if (St == YuhuEscapeState::NoEscape && HasVolatileField)
@@ -1119,7 +1416,7 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     }
 
     if (willReplace)
-      ScalarCandidates.push_back({&I, Size, SlotOops, false});
+      ScalarCandidates.push_back({&I, Size, SlotOops, false, Handoff});
   }
 
   // If yuhu.slot.oop is derived from different allocas, then we shouldn't scalarize these oops.
@@ -1156,7 +1453,8 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   // scalarizable allocations (otherwise every dump overwrites the last).
   for (unsigned Idx = 0; Idx < ScalarCandidates.size(); ++Idx)
       if (!ScalarCandidates[Idx].OopSlotHasDifferentAllocas)
-          scalarReplace(ScalarCandidates[Idx].Anchor, ScalarCandidates[Idx].Size, F, Idx);
+          scalarReplace(ScalarCandidates[Idx].Anchor, ScalarCandidates[Idx].Size, F, Idx,
+                        ScalarCandidates[Idx].Handoff);
 
   return PreservedAnalyses::none();
 }

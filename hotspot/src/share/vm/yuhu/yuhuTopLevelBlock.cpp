@@ -1104,9 +1104,24 @@ void YuhuTopLevelBlock::handle_return(BasicType type, Value* exception) {
   if (type != T_VOID) {
     llvm::Value* ret_slot = function()->return_slot();
     assert(ret_slot != NULL, "return slot must exist for non-void returns");
-    builder()->CreateStore(
+    llvm::StoreInst* ret_store = builder()->CreateStore(
       pop_result(type)->generic_value(),
       ret_slot);
+    // Stamp the handoff.  For a non-void method the result always travels through
+    // memory rather than through SSA: the unified exit block loads this slot back,
+    // and after AlwaysInliner flattens a Path B inlinee the reader is the caller.
+    // That load hangs off the frame alloca, so it is not a user of any allocation
+    // anchor and a use-graph walk cannot reach it from the producer side.  The tag
+    // names the channel for YuhuEscapeAnalysisPass, which indexes the slot's loads
+    // and stores, follows the reload into the caller's uses to settle the escape
+    // verdict, forwards it to the stack object when the allocation is
+    // scalar-replaced, and refuses the candidate if the slot can hold anything
+    // else.  Without that the pass would read this store as a recoverable spill,
+    // nullify it in scalarReplace step 6 and hand the caller a null.  Only the
+    // value-carrying store is tagged: the exception-path store above writes
+    // a constant null and no anchor can flow to it.
+    ret_store->setMetadata("yuhu.return.slot",
+                           MDNode::get(builder()->getContext(), SmallVector<llvm::Metadata *, 0>()));
   }
 
   if (exception) {
@@ -3058,7 +3073,20 @@ void YuhuTopLevelBlock::acquire_lock(Value *lockee, int exception_action) {
 
   // Store the object into the BasicObjectLock slot so the runtime's
   // YuhuRuntime::monitorenter can read it back via lock->obj().
-  builder()->CreateStore(lockee, monitor_object_addr);
+  //
+  // Tag the store for YuhuEscapeAnalysisPass.  This is a frame-slot write whose
+  // readers live outside the IR: the runtime stub dereferences lock->obj(), and
+  // the debug recorder describes the same location as a monitor oop for both the
+  // OopMap (monitor_object_offset_in_bytes -> oopmap->set_oop) and the scope's
+  // BasicObjectLock value.  Nothing can forward or nullify it, so the pass must be
+  // able to name the channel instead of lumping it in with unknown spills: it
+  // records the slot, lets its runtime-call post-pass grade the candidate
+  // (ArgEscape -- the stub may observe the oop but cannot publish it), and refuses
+  // outright in scalarReplace's tripwire assert if a locked object ever reached the
+  // nullification step.
+  llvm::StoreInst* mon_store = builder()->CreateStore(lockee, monitor_object_addr);
+  mon_store->setMetadata("yuhu.monitor.slot",
+                         MDNode::get(builder()->getContext(), SmallVector<llvm::Metadata *, 0>()));
   set_num_monitors(monitor + 1);
 
   // Always go through the runtime stub; no inline fast path here.

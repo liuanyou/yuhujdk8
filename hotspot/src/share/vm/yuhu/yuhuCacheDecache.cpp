@@ -356,6 +356,17 @@ void YuhuNormalEntryCacher::process_local_slot(int          index,
     }
 
     // Write into frame locals so downstream reads see it in the expected slot
+    //
+    // Deliberately NOT tagged, unlike the decacher's spill stores and
+    // YuhuInlineEntryCacher's binding below: this site writes the *outer* method's
+    // parameter slots from Argument*/register reads in the entry block, which
+    // precedes every !yuhu.new in the function, so the stored value can never be
+    // (or derive from) an allocation this compilation could scalarize.  It is
+    // therefore invisible to YuhuEscapeAnalysisPass's store branch by
+    // construction.  If a candidate later reuses the same bytecode slot, the
+    // entry store merely appears as a foreign incomer to that slot, which is
+    // exactly how it should be judged -- adding a home-class tag here would
+    // instead register a caller-owned object as one of our scalar homes.
     builder()->CreateStore(
       loaded,
       stack()->slot_addr(adjusted_offset(value, offset), stack_ty));
@@ -529,9 +540,29 @@ void YuhuInlineEntryCacher::process_local_slot(int          index,
   // rewrites every use of the Argument* -- including this store's source --
   // to the caller's actual Value, so the store becomes an ordinary spill to
   // the merged alloca inside the caller.
-  builder()->CreateStore(
+  //
+  // Name the channel for YuhuEscapeAnalysisPass with a BARE tag.  Once the
+  // inlinee is flattened, an oop parameter binding whose caller passed a
+  // scalarizable allocation is an untagged frame-slot store with no reader in the
+  // IR -- indistinguishable from a spill down some channel nobody can rebuild,
+  // which the pass has to refuse.  It is not that kind of store, and it is not a
+  // home either: no bundle describes this offset yet (the inlinee's first
+  // statepoint is its own call site, where YuhuDecacher::process_local_slot
+  // materializes and stamps the same slot -- that sibling is what registers the
+  // home), and no reload is due here, because the cached YuhuValue keeps a live
+  // handle on the Argument* and YuhuCacher::process_local_slot early-returns on
+  // that.  The write exists for the shapes that do read it (a call inside the
+  // inlinee forcing a refresh, OSR, the bundle's slot locations), which is why it
+  // stays emitted; it is simply unread in the confined ones.  The tag must NOT be
+  // `yuhu.slot.oop`: the pass reads that as a registered home and hands the slot
+  // to the recorder, which would graft this object's mirrors onto a location no
+  // bundle claims.  The pass treats `yuhu.inlinee.arg.slot` exactly like an
+  // unreloaded return slot -- rewritable to null, unobservable from the IR.
+  llvm::StoreInst* bind = builder()->CreateStore(
     loaded,
     stack()->slot_addr(adjusted_offset(value, offset), stack_ty));
+  bind->setMetadata("yuhu.inlinee.arg.slot",
+                    MDNode::get(builder()->getContext(), SmallVector<llvm::Metadata *, 0>()));
 
   // Update the cached YuhuValue to point at the live llvm::Value*.
   *addr = YuhuValue::create_generic(

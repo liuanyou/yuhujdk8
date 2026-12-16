@@ -66,10 +66,34 @@ enum class YuhuEscapeState {
 // narrowOop encode inline asm, same-method containers (phi / select) and
 // comparison/null-checks are treated as transparent; field loads are inert; a
 // field store whose ADDRESS derives from the anchor writes INTO the object
-// (local).  Decache spills into the method's own frame alloca (%extended_sp)
-// are recoverable: the slot is recorded and every load from it re-joins the
-// walk, so a spill -> reload -> putstatic publish is still caught (C2 treats
-// local-slot stores the same way).  The object escapes (and is therefore not
+// (local).  Decache spills into the method's own frame alloca (%extended_sp) are
+// recoverable when the decacher stamped them as deopt/GC homes (`yuhu.slot.oop`):
+// the slot is recorded so a call that reaches the frame is caught, and the
+// recorder can rebuild the value after the allocation is deleted (C2 treats
+// local-slot stores the same way).  Any other frame-slot store is judged by what
+// reads the slot back, from a per-function index of (frame alloca, byte offset)
+// -> loads/stores: a slot with a reload -- the per-scope return slot written by
+// YuhuTopLevelBlock::handle_return, which AlwaysInliner leaves as a store in the
+// inlinee and a load in the caller's unified exit block -- is a *handoff*, and the
+// walk crosses the store -> load hop so the consumer decides the verdict (putfield,
+// call or `ret` on the far side escape; confined use stays NoEscape).  The
+// transform forwards each followed reload to the stack object, which is what lets
+// step 6 nullify the slot store without handing the reader a null.  The same
+// forwarding serves a registered home that YuhuCacher::read_value_from_frame reads
+// back after the call: null is a legal value for the home's OopMap claim and the
+// recorder rebuilds a scalar home from its mirrors, reloaded or not.  A reloaded
+// slot that a foreign value can reach, whose reload merges with a foreign value in
+// a phi/select, or whose reload reaches a call has no sound rewriting and is
+// classified GlobalEscape; so is a slot store that carries no channel tag and has
+// no reload at all.  Four tags name the writable channels: `yuhu.slot.oop` (a
+// deopt/GC home, registered with the recorder), `yuhu.return.slot` (the per-scope
+// return handoff), `yuhu.inlinee.arg.slot` (a Path B inlinee's parameter binding,
+// bare because it must never be registered as a home -- the decacher's sibling
+// store at the inlinee's first call is what claims that offset) are all rewritable
+// once their readers are forwarded; `yuhu.monitor.slot` (acquire_lock's
+// BasicObjectLock) is not, since the runtime stub reads the lockee back out of the
+// frame, so it stays a recorded spill for the rule in the next paragraph.  The
+// object escapes (and is therefore not
 // replaceable) the moment it is: stored as the VALUE of a store into foreign
 // memory (including the encoded-i32 form of a putfield/putstatic), returned,
 // thrown, or passed to a call it cannot be proven not to leak through.  A call
