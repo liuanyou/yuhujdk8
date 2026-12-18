@@ -920,6 +920,28 @@ void YuhuBuilder::CreateUpdateBarrierSet(BarrierSet* bs, Value* thread,
   }
 }
 
+// Stamp a GC write barrier's address arithmetic with `yuhu.write_barrier`, the
+// tag YuhuEscapeAnalysisPass exempts (see classifyAllocation).  A barrier derives
+// the field's card-table (or remembered-set) entry from the field address --
+// ptrtoint, shift, xor, getelementptr -- and that chain says nothing about where
+// the object went; without the stamp the escape walk's conservative default
+// reports a plain reference store as an unrecognized leak, exactly like the
+// narrowOop encode asm used to.
+//
+// Stamp ONLY the nodes that carry no word about where the object went: the address
+// arithmetic, and (for G1's queue-full edges) the leaf call that receives a card
+// address.  The barrier's field load and its card stores stay untagged so the pass
+// keeps grading them: the load a SATB pre barrier performs IS a reference read
+// worth reporting, and a store of the object itself must never talk its way past
+// the escape verdict.
+static void mark_barrier_inst(llvm::Value* inst) {
+  llvm::Instruction* I = llvm::dyn_cast<llvm::Instruction>(inst);
+  if (I == NULL) {
+    return;                    // folded into a constant expression: no node to tag
+  }
+  I->setMetadata("yuhu.write_barrier", llvm::MDNode::get(I->getContext(), {}));
+}
+
 void YuhuBuilder::CreateCardTablePostBarrier(BarrierSet* bs, Value* field) {
     CardTableModRefBS* ctbs = (CardTableModRefBS*) bs;
 
@@ -944,6 +966,12 @@ void YuhuBuilder::CreateCardTablePostBarrier(BarrierSet* bs, Value* field) {
     CreateStore(
             LLVMValue::jbyte_constant(CardTableModRefBS::dirty_card_val()),
             card_entry_ptr);
+
+    // Steps 1-3 are the address arithmetic; the dirty-card store above is left
+    // untagged (see mark_barrier_inst).
+    mark_barrier_inst(field_addr_int);
+    mark_barrier_inst(card_index);
+    mark_barrier_inst(card_entry_ptr);
 }
 
 // Leaf call used by the two queue-full edges below.
@@ -969,6 +997,12 @@ void YuhuBuilder::CreateBarrierLeafCall(Value* callee, FunctionType* func_type,
   args.push_back(arg0);
   args.push_back(arg1);
   llvm::CallInst* call = CreateCall(func_type, callee, args);
+  // Its argument is the card (or SATB-buffer) address the barrier derived from the
+  // field address -- the same bookkeeping mark_barrier_inst covers on the
+  // arithmetic above.  Logging a card does not publish the object, but the escape
+  // walk sees an anchor-derived pointer handed to a call and grades it as a
+  // handoff, which would cost a G1 reference store its NoEscape verdict.
+  mark_barrier_inst(call);
 
   llvm::LLVMContext &Ctx = getContext();
   llvm::AttrBuilder AB(Ctx);
@@ -1077,10 +1111,15 @@ void YuhuBuilder::CreateG1PostBarrier(BarrierSet* bs, Value* thread,
 
   // Does the store cross heap regions?  A region-local reference never enters
   // the remembered set, so this is the barrier's common exit.
+  Value* region_diff = CreateXor(store_int, val_int, "g1_region_diff");
   Value* cross = CreateLShr(
-      CreateXor(store_int, val_int),
+      region_diff,
       LLVMValue::intptr_constant(HeapRegion::LogOfHRGrainBytes), "g1_cross_regions");
   CreateCondBr(CreateICmpNE(cross, LLVMValue::intptr_constant(0)), not_null, done);
+  mark_barrier_inst(store_int);
+  mark_barrier_inst(val_int);
+  mark_barrier_inst(region_diff);
+  mark_barrier_inst(cross);
 
   // Crosses regions, storing NULL?
   SetInsertPoint(not_null);
@@ -1095,6 +1134,8 @@ void YuhuBuilder::CreateG1PostBarrier(BarrierSet* bs, Value* thread,
       CreateIntToPtr(LLVMValue::intptr_constant((intptr_t) ctbs->byte_map_base),
                      PointerType::getUnqual(YuhuType::jbyte_type()), "g1_card_table"),
       card_index, "g1_card_addr");
+  mark_barrier_inst(card_index);
+  mark_barrier_inst(card_addr);
   // The young value means the card is already in the remembered set.
   LoadInst* young = CreateLoad(YuhuType::jbyte_type(), card_addr, "g1_card_young");
   young->setVolatile(true);   // do not let the two reads below collapse into one

@@ -193,6 +193,132 @@ SlotIndex buildSlotIndex(Function &F, const llvm::DataLayout &DL) {
   return Index;
 }
 
+// -----------------------------------------------------------------------------
+// Reference-typed heap loads, indexed once per function (#5/#8 detection).
+//
+// Under UseCompressedOops a reference field is an i32 word, so a getfield of an
+// object is type-indistinguishable from an int field read.  The WRITE side solves
+// that with the `yuhu.narrow_oop_store` tag (YuhuNarrowOopInvariant::mark_store,
+// see the StoreInst branch below); nothing tags the READ side, and a field that
+// is read without ever being written in this method left the classifier blind --
+// it reported the object primitive-only, the transform deleted the allocation
+// together with do_new's body memset, and the read yielded an undef word that its
+// consumer decodes into an arbitrary pointer and publishes into a real field
+// through a barrier, which logs the garbage as a GC root.
+//
+// The read is identifiable structurally, without the klass layout:
+// YuhuBlock's do_field_access expands a reference getfield through
+// YuhuBuilder::CreateDecodeHeapOop whenever compressed oops are on -- even when the
+// value is only compared against null -- and that function always ends in
+// `inttoptr to ptr addrspace(1)`:
+//     load i32 -> zext i64 -> opaque `lsl` asm -> [add narrow_oop_base] -> inttoptr
+// No primitive field read grows an inttoptr into the GC addrspace.  Peel backwards
+// from each such inttoptr to the loads underneath it.  Under !UseCompressedOops
+// the getfield is already a ptr addrspace(1) load, which loadsReferenceValue
+// detects from the loaded type instead.
+//
+// The peel is deliberately narrow: one-operand casts, an add/sub/shift of a
+// constant (the base and shift forms), an opaque inline-asm hop, and phi/select
+// merges (a narrow word merged with another can still be an oop).  A value that
+// reaches an inttoptr through anything else is not attributable to a load, so
+// nothing is recorded for it.
+//
+// llvm::-qualified throughout: this translation unit also sees HotSpot's own
+// ::Instruction / ::Value (see the same note on buildSlotIndex above).
+void collectReferenceLoads(const llvm::Function &F,
+                           llvm::DenseSet<const llvm::LoadInst *> &Out) {
+  llvm::SmallVector<const llvm::Value *, 32> Work;
+  llvm::DenseSet<const llvm::Value *> Seen;
+
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      const auto *I2P = llvm::dyn_cast<llvm::IntToPtrInst>(&I);
+      if (!I2P || !I2P->getType()->isPointerTy() ||
+          I2P->getType()->getPointerAddressSpace() != 1)
+        continue;
+      Work.push_back(I2P->getOperand(0));
+    }
+  }
+
+  while (!Work.empty()) {
+    const llvm::Value *V = Work.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+
+    if (const auto *LI = llvm::dyn_cast<llvm::LoadInst>(V)) {
+      // A reference read straight out of the heap: an integer word (the narrow
+      // form) taken from an address in the GC addrspace.
+      if (LI->getType()->isIntegerTy() &&
+          LI->getPointerOperand()->getType()->isPointerTy() &&
+          LI->getPointerOperand()->getType()->getPointerAddressSpace() == 1)
+        Out.insert(LI);
+      continue;
+    }
+    if (const auto *CI = llvm::dyn_cast<llvm::CastInst>(V)) {
+      Work.push_back(CI->getOperand(0));
+      continue;
+    }
+    if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+      for (const llvm::Use &U : BO->operands())
+        if (!llvm::isa<llvm::Constant>(U.get()))
+          Work.push_back(U.get());
+      continue;
+    }
+    if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(V)) {
+      // The opaque shift / base hop of CreateDecodeHeapOop.  Inline asm only --
+      // a real callee's result is not a heap word this pass can attribute.
+      if (!CB->getCalledFunction()) {
+        for (const llvm::Value *A : CB->args())
+          if (!llvm::isa<llvm::Constant>(A))
+            Work.push_back(A);
+      }
+      continue;
+    }
+    if (const auto *PN = llvm::dyn_cast<llvm::PHINode>(V)) {
+      for (const llvm::Value *A : PN->incoming_values())
+        Work.push_back(A);
+      continue;
+    }
+    if (const auto *SEL = llvm::dyn_cast<llvm::SelectInst>(V)) {
+      Work.push_back(SEL->getTrueValue());
+      Work.push_back(SEL->getFalseValue());
+      continue;
+    }
+  }
+}
+
+// True if `LI` reads a reference rather than a primitive: the loaded value either
+// is an oop (uncompressed references) or is decoded into one (see
+// collectReferenceLoads).  Whether the address belongs to the candidate is a
+// separate question, answered by the caller's derivesFrom test.
+bool loadsReferenceValue(const llvm::LoadInst *LI,
+                         const llvm::DenseSet<const llvm::LoadInst *> &RefLoads) {
+  if (LI->getType()->isPointerTy() &&
+      LI->getType()->getPointerAddressSpace() == 1)
+    return true;
+  return RefLoads.count(LI) != 0;
+}
+
+// True for the nodes a GC write barrier stamped `yuhu.write_barrier` with: the
+// address arithmetic that turns a reference field's address into its card-table
+// entry (ptrtoint -> lshr card_shift -> gep off byte_map_base) or, for G1, into
+// the region-crossing test and the remembered-set card index (ptrtoint -> xor ->
+// lshr).  Like the narrowOop encode asm, this is bookkeeping *about* the object,
+// not a use of it: nothing is handed to code outside the method, and the only
+// value that reaches memory is a constant card age written to the card table, and
+// the queue-full leaf call's argument is that card address, not the object.
+// Without the stamp the walk's conservative default graded every reference
+// putfield as "unrecognized use of the object" -> GlobalEscape (Serial / Parallel),
+// or ArgEscape from the G1 runtime call, hiding the reference-field verdict it had
+// just earned.  Emission side: mark_barrier_inst in yuhuBuilder.cpp, which leaves
+// the barrier's field load and card stores untagged on purpose so they keep being
+// graded -- the SATB pre barrier's load is a real reference read, and a store of
+// the object must stay visible.
+bool isBarrierInst(const llvm::User *U) {
+  const auto *I = llvm::dyn_cast<const llvm::Instruction>(U);
+  return I != nullptr && I->getMetadata("yuhu.write_barrier") != nullptr;
+}
+
 // What the classifier learned about frame slots a candidate was spilled into and
 // *read back out of*.  Such a slot is a handoff: the object's fate is decided on
 // the far side of the load, so the walk has to cross the hop and the transform
@@ -227,12 +353,16 @@ struct SlotHandoff {
 // confined, ArgEscape if it is only ever handed to a call, and GlobalEscape as
 // soon as any leak is seen.  Reason names the first decisive escape.
 //
-// M3: also reports whether the object has any reference-typed own-field store
-// via Out_HasRefField.  The scalar-replacement transform consumes this flag to
-// exclude objects whose fields include a ptr addrspace(1) (the collector must
-// still trace those references, so stack-allocation is unsafe for them).  The
-// header stores (mark word = i64, klass = i64 after narrow-klass encoding) do
-// NOT trigger the flag because their value types are integers.
+// M3: also reports whether the object has any reference-typed own-field access
+// via Out_HasRefField -- either a store INTO a field whose value is an oop (a full
+// pointer or a tagged narrowOop), or a read OUT of a field that is materialised as
+// an oop.  Out_HasRefFieldRead names the second one, which is the only signal for
+// a field this method never writes.  The scalar-replacement transform consumes the
+// flag to exclude objects whose fields can hold a live ptr addrspace(1) (the
+// collector must still trace those references, and a scalar clone has no home for
+// one, so stack-allocation is unsafe for them).  The header stores (mark word =
+// i64, klass = i64 after narrow-klass encoding) do NOT trigger the flag because
+// their value types are integers and nothing decodes them into an oop.
 //
 // M4.3: the anchor-home guard below needs the same metadata reader that step 8
 // uses; defined further down next to its other callers.
@@ -261,10 +391,14 @@ static bool readIntMetadataOp(const llvm::Instruction *I, const char *Tag,
 // instead of silently shipping a null.
 YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &DL,
                                    const Function *F, const char *&Reason,
-                                   bool &Out_HasRefField, bool &Out_HasVolatileField,
+                                   bool &Out_HasRefField, bool &Out_HasRefFieldRead,
+                                   bool &Out_HasVolatileField,
                                    SmallVector<const StoreInst*, 32> &Slot_Oops,
-                                   const SlotIndex &Slots, SlotHandoff &Out_Handoff) {
+                                   const SlotIndex &Slots,
+                                   const DenseSet<const llvm::LoadInst *> &RefLoads,
+                                   SlotHandoff &Out_Handoff) {
   Out_HasRefField = false;
+  Out_HasRefFieldRead = false;
   Out_HasVolatileField = false;
   SmallVector<const User *, 32> Work;
   for (const User *U : Anchor->users())
@@ -297,9 +431,11 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
 
     // Transparent address arithmetic and same-method containers: the object has
     // not escaped yet, but we must keep following where the derived value goes.
+    // A write barrier's card/region arithmetic is transparent for the same reason
+    // (isBarrierInst); its own stores, loads and calls are still graded below.
     if (isa<PHINode>(U) || isa<SelectInst>(U) || isa<BitCastInst>(U) ||
         isa<AddrSpaceCastInst>(U) || isa<GetElementPtrInst>(U) ||
-        isa<PtrToIntInst>(U) || isa<IntToPtrInst>(U)) {
+        isa<PtrToIntInst>(U) || isa<IntToPtrInst>(U) || isBarrierInst(U)) {
       for (const User *UU : U->users())
         Work.push_back(UU);
       continue;
@@ -320,6 +456,32 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
           for (const User *UU : U->users())
             Work.push_back(UU);
           continue;
+        }
+      }
+      // Reading *out of* the object leaks nothing either, but it is not free for
+      // the gates: a reference-typed field read proves the object can hold a live
+      // oop, and a scalar clone has nowhere to keep one that the collector would
+      // find.  Grading only the store side (yuhu.narrow_oop_store) hides exactly
+      // the shapes where this method writes nothing: a field left at its freshly-
+      // allocated null, or one filled by a hop this walk cannot attribute.  Such a
+      // read is worse than a lost optimization once the allocation is deleted -- the
+      // body memset goes with it and the field load yields undef, which the decode
+      // turns into an arbitrary pointer.  The candidate is refused instead, which is
+      // the cheap half of what C2 gets from resolving an unknown field value to
+      // zerocon (opto/macro.cpp); Out_HasRefFieldRead marks this rule in the trace so
+      // a lost scalarization can be told apart from a store-detected reference
+      // field.  A volatile own field read is graded the same way the store branch
+      // grades a volatile write: YuhuBlock::do_field_access lowers a Java volatile
+      // getfield through YuhuBuilder::CreateAtomicLoad, whose isVolatile default
+      // makes LoadInst::isVolatile() true, and SROA refuses to promote an alloca
+      // with volatile traffic, so the clone would survive into RS4GC, which has no
+      // AllocaInst case.
+      if (derivesFrom(Anchor, LI->getPointerOperand(), &Aliases)) {
+        if (LI->isVolatile())
+          Out_HasVolatileField = true;
+        if (loadsReferenceValue(LI, RefLoads)) {
+          Out_HasRefField = true;
+          Out_HasRefFieldRead = true;
         }
       }
       continue;
@@ -1354,6 +1516,12 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   // anybody reads a slot back.
   const SlotIndex Slots = buildSlotIndex(F, F.getDataLayout());
 
+  // Loads whose narrow word the builder materialises into an oop, so the walk can
+  // recognise a reference-typed field READ as well as a reference-typed store
+  // (see collectReferenceLoads).
+  DenseSet<const llvm::LoadInst *> RefLoads;
+  collectReferenceLoads(F, RefLoads);
+
   for (Instruction &I : instructions(F)) {
     MDNode *Tag = I.getMetadata("yuhu.new");
     if (!Tag)
@@ -1374,8 +1542,9 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
 
     const char *Reason = "n/a";
     bool HasRefField = false;
+    bool HasRefFieldRead = false;
     bool HasVolatileField = false;
-    YuhuEscapeState St = classifyAllocation(&I, F.getDataLayout(), &F, Reason, HasRefField, HasVolatileField, SlotOops, Slots, Handoff);
+    YuhuEscapeState St = classifyAllocation(&I, F.getDataLayout(), &F, Reason, HasRefField, HasRefFieldRead, HasVolatileField, SlotOops, Slots, RefLoads, Handoff);
     // A handoff the transform cannot honor has no sound rewriting: nullifying the
     // store breaks the reader, forwarding breaks whatever else shares the slot or
     // receives the pointer.  A reload that is exclusive to this object is fine --
@@ -1407,7 +1576,8 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
         errs() << "  (primitive-only, scalar-replaced"
                << (Handoff.FollowedReload ? ", via frame handoff" : "") << ")";
       else if (St == YuhuEscapeState::NoEscape && !primitiveOnly)
-        errs() << "  (has reference field, not scalarized)";
+        errs() << "  (has reference field, not scalarized"
+               << (HasRefFieldRead ? ", read as an object" : "") << ")";
       else if (St == YuhuEscapeState::NoEscape && HasVolatileField)
         errs() << "  (volatile field, not SROA-promotable)";
       else

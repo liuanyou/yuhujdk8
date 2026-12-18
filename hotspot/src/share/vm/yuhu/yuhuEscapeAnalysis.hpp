@@ -63,10 +63,17 @@ enum class YuhuEscapeState {
 //
 // The classifier is a conservative use-graph walk from each allocation anchor.
 // Address arithmetic (getelementptr / bitcast / addrspacecast / ptr<->int), the
-// narrowOop encode inline asm, same-method containers (phi / select) and
-// comparison/null-checks are treated as transparent; field loads are inert; a
-// field store whose ADDRESS derives from the anchor writes INTO the object
-// (local).  Decache spills into the method's own frame alloca (%extended_sp) are
+// narrowOop encode inline asm, a write barrier's card/region arithmetic
+// (`yuhu.write_barrier`), same-method containers (phi / select) and
+// comparison/null-checks are treated as transparent; a field load is inert for
+// escape purposes (reading through the object exposes nothing), yet a
+// reference-typed one -- an addrspace(1) load, or a narrow word that an
+// `inttoptr to ptr addrspace(1)` decodes -- proves the field can hold a live oop
+// and takes the object out of the primitive-only transform, because a scalar clone
+// has no GC-visible home for a reference and the transform also erases the body
+// memset that made the field read null; a field store whose ADDRESS derives from
+// the anchor writes INTO the object (local).  Decache spills into the method's own
+// frame alloca (%extended_sp) are
 // recoverable when the decacher stamped them as deopt/GC homes (`yuhu.slot.oop`):
 // the slot is recorded so a call that reaches the frame is caught, and the
 // recorder can rebuild the value after the allocation is deleted (C2 treats
@@ -103,11 +110,26 @@ enum class YuhuEscapeState {
 // reads the oop back out of the frame.  Anything unrecognized defaults to
 // GlobalEscape.
 //
-// Known conservatism (aligned with the M3 primitive-only scope): an object with
-// a reference-typed field emits a card-table write barrier that feeds
-// ptrtoint(field-address) into a runtime call, which this walk reads as an
-// escape.  Such objects are outside M3's transform anyway, so the false-positive
-// is harmless; extending the walk (and the transform) to reference fields is M4.
+// Known conservatism (aligned with the M3 primitive-only scope): a reference-typed
+// field store makes the emitter compute the field's card-table entry (Serial /
+// Parallel) or its region and remembered-set card (G1) out of the field address --
+// ptrtoint / shift / xor / getelementptr, plus a leaf call on a full queue whose
+// argument is that card address.  Both are stamped
+// `yuhu.write_barrier` at emission (mark_barrier_inst in yuhuBuilder.cpp) and the
+// walk treats it as address arithmetic, so an object whose only "leak" is its own
+// write barrier is classified NoEscape as it should be.  It is still refused for
+// the transform, because the field itself is reference-typed: Out_HasRefField keeps
+// it out of M3's primitive-only scope, which is where M4's Location::narrowoop
+// mirror typing takes over.
+// NB: when M4 does scalarize such an object it must erase the barrier region along
+// with the reference store, not merely ignore it.  byte_map_base is
+// `_byte_map - (heap_low_bound >> card_shift)` (cardTableModRefBS.cpp), so
+// &byte_map_base[stack_addr >> card_shift] is either outside the array or the card
+// of an unrelated heap location, and G1's queue push would log that address as a
+// card; the surviving ptrtoint would also keep the addrspace(1) clone address-taken
+// so SROA could not promote it into registers, leaving an alloca for RS4GC's
+// findBaseDefiningValue (which has no AllocaInst case) to choke on -- the same
+// failure the volatile-field rule exists to avoid.
 // NB: frame-slot recoverability is classification-level only; M3 must still
 // reconcile every allocation whose slot was live at a call that receives the
 // frame (deopt/GC materialization) before deleting the allocation.
