@@ -18,6 +18,12 @@
  * slow-path new_instance call, and returns PreservedAnalyses::none().  The
  * subsequent ADCE/SROA/DSE/SimplifyCFG pass group (added in runGCPasses) then
  * scalarizes the alloca into SSA registers and cleans dead allocation code.
+ *
+ * M4 widens that to NoEscape allocations with reference fields: scalarReplace step 0 first
+ * erases the candidate's own write-barrier regions (the builder stamped each whole region
+ * as `yuhu.write_barrier = !{i32 rid}`), and a candidate whose reference fields the pass
+ * cannot account for is refused instead of half-mirrored.  Both halves -- the region checks
+ * and what the deopt side still lacks -- are spelled out under "Known conservatism" below.
  */
 
 #ifndef SHARE_VM_YUHU_YUHUESCAPENALYSIS_HPP
@@ -68,9 +74,9 @@ enum class YuhuEscapeState {
 // comparison/null-checks are treated as transparent; a field load is inert for
 // escape purposes (reading through the object exposes nothing), yet a
 // reference-typed one -- an addrspace(1) load, or a narrow word that an
-// `inttoptr to ptr addrspace(1)` decodes -- proves the field can hold a live oop
-// and takes the object out of the primitive-only transform, because a scalar clone
-// has no GC-visible home for a reference and the transform also erases the body
+// `inttoptr to ptr addrspace(1)` decodes -- proves the field can hold a live oop, which is
+// exactly what scalarReplace's reference-field gate has to account for (step 0 below): a
+// scalar clone has no GC-visible home for a reference and the transform also erases the body
 // memset that made the field read null; a field store whose ADDRESS derives from
 // the anchor writes INTO the object (local).  Decache spills into the method's own
 // frame alloca (%extended_sp) are
@@ -110,19 +116,35 @@ enum class YuhuEscapeState {
 // reads the oop back out of the frame.  Anything unrecognized defaults to
 // GlobalEscape.
 //
-// Known conservatism (aligned with the M3 primitive-only scope): a reference-typed
-// field store makes the emitter compute the field's card-table entry (Serial /
-// Parallel) or its region and remembered-set card (G1) out of the field address --
-// ptrtoint / shift / xor / getelementptr, plus a leaf call on a full queue whose
-// argument is that card address.  Both are stamped
-// `yuhu.write_barrier` at emission (mark_barrier_inst in yuhuBuilder.cpp) and the
-// walk treats it as address arithmetic, so an object whose only "leak" is its own
-// write barrier is classified NoEscape as it should be.  It is still refused for
-// the transform, because the field itself is reference-typed: Out_HasRefField keeps
-// it out of M3's primitive-only scope, which is where M4's Location::narrowoop
-// mirror typing takes over.
-// NB: when M4 does scalarize such an object it must erase the barrier region along
-// with the reference store, not merely ignore it.  byte_map_base is
+// Known conservatism (a reference-typed field is accounted for, never blanket-refused):
+// a reference-typed field store makes the emitter compute the field's card-table entry
+// (Serial / Parallel) or its region and remembered-set card (G1) out of the field address --
+// ptrtoint / shift / xor / getelementptr, plus the tests, the branch into the slow
+// path, the queue pushes and the leaf call on a full queue whose argument is that card
+// address.  The builder stamps *the whole region of each barrier*, not just its
+// arithmetic, with `yuhu.write_barrier = !{i32 rid}`, a module-unique id
+// (stamp_barrier_region / next_barrier_region_id in yuhuBuilder.cpp), and the walk
+// treats a stamped node as address arithmetic, so an object whose only "leak" is its
+// own write barrier is classified NoEscape as it should be.  The program's own field
+// store stays untagged, so a store of the object into foreign memory is still graded.
+// Out_HasRefField used to end the matter there -- M3's scope was primitive-only, because the
+// collector has to trace a reference field and a scalar clone has no home for one.  M4
+// replaces that blanket refusal with per-field accounting: scalarReplace step 0
+// (analyzeBarrierRegions / eraseBarrierRegions) deletes the candidate's own barrier regions
+// from the IR, and it only claims a region it can
+// prove it owns: attributed through the anchor's alias class, closed (no node's result
+// used outside the region), one join block, entered only by the barrier's own branch,
+// back out to that join, and with no invoke / landing pad / phi of the region in program
+// code.  A region that fails any of that check refuses the candidate instead of being
+// half removed.  The remaining reference-field shapes that have no mirror are refused
+// the same way, by facts collected during the walk: a self-referential store (`h.f = h`
+// -- a stack address cannot be mirrored as an oop), a reference field that is read at an
+// offset no reference store in the method writes (deleting the allocation deletes do_new's
+// memset, so the read would yield undef where the program would have seen null), and an
+// access whose byte offset from the object is not a constant (an array element, or a
+// field reached through a ptr<->int hop) -- a mirror is identified by its offset.
+// NB: the region has to be *erased*, not merely ignored, once the object is scalarized:
+// byte_map_base is
 // `_byte_map - (heap_low_bound >> card_shift)` (cardTableModRefBS.cpp), so
 // &byte_map_base[stack_addr >> card_shift] is either outside the array or the card
 // of an unrelated heap location, and G1's queue push would log that address as a
@@ -130,6 +152,11 @@ enum class YuhuEscapeState {
 // so SROA could not promote it into registers, leaving an alloca for RS4GC's
 // findBaseDefiningValue (which has no AllocaInst case) to choke on -- the same
 // failure the volatile-field rule exists to avoid.
+// NB: the refusal facts and step 0 are the whole safety story for now.  The mirrored
+// reference fields are not yet enumerated into the deopt operand bundle nor claimed as
+// Location::narrowoop homes, so a deoptimization out of such a frame restores an undefined
+// value for them -- which is why a shape the accounting cannot name is refused rather than
+// scalarized, and why the trace prints how many regions a candidate erased.
 // NB: frame-slot recoverability is classification-level only; M3 must still
 // reconcile every allocation whose slot was live at a call that receives the
 // frame (deopt/GC materialization) before deleting the allocation.
