@@ -886,7 +886,7 @@ bool YuhuBuilder::needs_g1_write_bars(BarrierSet* bs) {
 void YuhuBuilder::CreatePreBarrierSet(BarrierSet* bs, Value* thread, Value* field) {
   if (needs_g1_write_bars(bs)) {
 #if INCLUDE_ALL_GCS
-    CreateG1PreBarrier(thread, field);
+    CreateG1PreBarrier(thread, field, next_barrier_region_id());
 #endif
     return;
   }
@@ -906,44 +906,90 @@ void YuhuBuilder::CreateUpdateBarrierSet(BarrierSet* bs, Value* thread,
                                         Value* field, Value* new_val) {
   if (needs_g1_write_bars(bs)) {
 #if INCLUDE_ALL_GCS
-    CreateG1PostBarrier(bs, thread, field, new_val);
+    CreateG1PostBarrier(bs, thread, field, new_val, next_barrier_region_id());
 #endif
     return;
   }
   switch (bs->kind()) {
     case BarrierSet::CardTableModRef:
     case BarrierSet::CardTableExtension:
-      CreateCardTablePostBarrier(bs, field);
+      CreateCardTablePostBarrier(bs, field, next_barrier_region_id());
       break;
     default:
       Unimplemented();
   }
 }
 
-// Stamp a GC write barrier's address arithmetic with `yuhu.write_barrier`, the
-// tag YuhuEscapeAnalysisPass exempts (see classifyAllocation).  A barrier derives
-// the field's card-table (or remembered-set) entry from the field address --
-// ptrtoint, shift, xor, getelementptr -- and that chain says nothing about where
-// the object went; without the stamp the escape walk's conservative default
-// reports a plain reference store as an unrecognized leak, exactly like the
-// narrowOop encode asm used to.
-//
-// Stamp ONLY the nodes that carry no word about where the object went: the address
-// arithmetic, and (for G1's queue-full edges) the leaf call that receives a card
-// address.  The barrier's field load and its card stores stay untagged so the pass
-// keeps grading them: the load a SATB pre barrier performs IS a reference read
-// worth reporting, and a store of the object itself must never talk its way past
-// the escape verdict.
-static void mark_barrier_inst(llvm::Value* inst) {
-  llvm::Instruction* I = llvm::dyn_cast<llvm::Instruction>(inst);
-  if (I == NULL) {
-    return;                    // folded into a constant expression: no node to tag
-  }
-  I->setMetadata("yuhu.write_barrier", llvm::MDNode::get(I->getContext(), {}));
+// One id per barrier region (see stamp_barrier_region).  Module-wide, because
+// AlwaysInliner merges inlinee blocks into the caller: a per-builder counter would
+// hand two barriers the same id in one function.  Same shape as do_new's alloc_id
+// (yuhuTopLevelBlock.cpp), and for the same reason -- an unscoped tag is a
+// whole-function predicate, and here the predicate drives a deletion.
+unsigned YuhuBuilder::next_barrier_region_id() {
+  static volatile jint barrier_region_seq = 0;
+  return (unsigned) Atomic::add(1, &barrier_region_seq);
 }
 
-void YuhuBuilder::CreateCardTablePostBarrier(BarrierSet* bs, Value* field) {
+// Stamp a GC write barrier's whole region with `yuhu.write_barrier = !{i32 rid}`,
+// the tag YuhuEscapeAnalysisPass exempts while it classifies (see
+// classifyAllocation) and erases when it scalarizes the store the barrier belongs
+// to (scalarReplace step 0).
+//
+// A barrier derives the field's card-table (or remembered-set) entry from the field
+// address -- ptrtoint, shift, xor, getelementptr -- tests it, and writes bookkeeping
+// into thread-local queues.  None of that says where the object went; unstamped, the
+// escape walk's conservative default reports a plain reference store as an
+// unrecognized leak (exactly like the narrowOop encode asm used to be).
+//
+// Everything the region owns therefore gets the tag, not just the arithmetic: the
+// address arithmetic and its `ptrtoint`, the thread-field loads, the test
+// comparisons, the branches (including the one that enters the region from the
+// caller's block, which is the only handle step 0 has on the region's control flow),
+// the volatile card reads and card stores, the queue pushes and the queue-full leaf
+// calls.  Two consequences are deliberate and load-bearing:
+//   - the walk stops grading a barrier-internal node, so the SATB pre barrier's load
+//     of the field it is about to overwrite no longer counts as a program-level
+//     reference READ (the store side already proves the field is a reference; an
+//     erased read must not be reported as one, or step 0's own safety rule for
+//     read-without-write would fire on bookkeeping traffic);
+//   - the region's node set is closed, so step 0 can prove it is deleting the whole
+//     barrier and nothing else.  `first`/`entry` bound the caller's own block, whose
+//     remaining instructions -- above all the field store -- belong to the program.
+void YuhuBuilder::stamp_barrier_region(unsigned rid, BasicBlock* entry, unsigned first,
+                                      ArrayRef<BasicBlock*> body,
+                                      bool entry_branches_into_region) {
+  llvm::LLVMContext &Ctx = getContext();
+  SmallVector<llvm::Metadata *, 1> ops;
+  ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+      llvm::Type::getInt32Ty(Ctx), rid)));
+  llvm::MDNode *tag = llvm::MDNode::get(Ctx, ops);
+
+  // The caller's block: the region's nodes start at index `first` and run to the
+  // end.  When the barrier branches out of this block, that branch is its own
+  // terminator and part of the region; otherwise the terminator (if one exists at
+  // all -- the insertion point is normally mid-block here) belongs to the program.
+  llvm::Instruction *term = entry->getTerminator();
+  unsigned idx = 0;
+  for (llvm::Instruction &I : *entry) {
+    const bool is_term = (term != NULL && &I == term);
+    if (idx >= first && (!is_term || entry_branches_into_region)) {
+      I.setMetadata("yuhu.write_barrier", tag);
+    }
+    ++idx;
+  }
+  for (BasicBlock* bb : body) {
+    for (llvm::Instruction &I : *bb) {
+      I.setMetadata("yuhu.write_barrier", tag);
+    }
+  }
+}
+
+void YuhuBuilder::CreateCardTablePostBarrier(BarrierSet* bs, Value* field, unsigned rid) {
     CardTableModRefBS* ctbs = (CardTableModRefBS*) bs;
+    // GetInsertBlock(), not GetBlockInsertionPoint() -- the latter names where the NEXT
+    // BLOCK would be spliced (BasicBlock::Create's insertBefore), not the block being built.
+    BasicBlock* entry = GetInsertBlock();
+    const unsigned first = (unsigned) entry->size();
 
     // 1. 计算卡表索引（仍然需要 ptrtoint，但只取地址值）
     Value* field_addr_int = CreatePtrToInt(field, YuhuType::intptr_type());
@@ -967,14 +1013,17 @@ void YuhuBuilder::CreateCardTablePostBarrier(BarrierSet* bs, Value* field) {
             LLVMValue::jbyte_constant(CardTableModRefBS::dirty_card_val()),
             card_entry_ptr);
 
-    // Steps 1-3 are the address arithmetic; the dirty-card store above is left
-    // untagged (see mark_barrier_inst).
-    mark_barrier_inst(field_addr_int);
-    mark_barrier_inst(card_index);
-    mark_barrier_inst(card_entry_ptr);
+    // Straight-line: the region ends where the caller's block ends, and no block
+    // was created (see stamp_barrier_region).
+    stamp_barrier_region(rid, entry, first, /*body=*/{}, /*entry_branches_into_region=*/false);
 }
 
-// Leaf call used by the two queue-full edges below.
+// Leaf call used by the two queue-full edges below.  It is emitted inside a barrier
+// region, so stamp_barrier_region tags it with the region's id: its argument is the
+// card (or SATB-buffer) address the barrier derived from the field address --
+// logging a card does not publish the object, but the escape walk sees an
+// anchor-derived pointer handed to a call and grades it as a handoff, which would
+// cost a G1 reference store its NoEscape verdict.
 void YuhuBuilder::CreateBarrierLeafCall(Value* callee, FunctionType* func_type,
                                        Value* arg0, Value* arg1) {
   uint64_t statepoint_id = YuhuStatepointIDGenerator::next();
@@ -997,12 +1046,6 @@ void YuhuBuilder::CreateBarrierLeafCall(Value* callee, FunctionType* func_type,
   args.push_back(arg0);
   args.push_back(arg1);
   llvm::CallInst* call = CreateCall(func_type, callee, args);
-  // Its argument is the card (or SATB-buffer) address the barrier derived from the
-  // field address -- the same bookkeeping mark_barrier_inst covers on the
-  // arithmetic above.  Logging a card does not publish the object, but the escape
-  // walk sees an anchor-derived pointer handed to a call and grades it as a
-  // handoff, which would cost a G1 reference store its NoEscape verdict.
-  mark_barrier_inst(call);
 
   llvm::LLVMContext &Ctx = getContext();
   llvm::AttrBuilder AB(Ctx);
@@ -1015,12 +1058,15 @@ void YuhuBuilder::CreateBarrierLeafCall(Value* callee, FunctionType* func_type,
 // Snapshot-at-the-beginning pre barrier: log the oop currently in the field
 // into this thread's SATB queue, so a concurrent mark that is in progress
 // still treats the object we are about to drop as reachable.
-void YuhuBuilder::CreateG1PreBarrier(Value* thread, Value* field) {
+void YuhuBuilder::CreateG1PreBarrier(Value* thread, Value* field, unsigned rid) {
   // The three addresses the machine sequence builds out of JavaThread's
   // inlined SATB PtrQueue (MacroAssembler::g1_write_barrier_pre).
   const int q_active = (int) in_bytes(JavaThread::satb_mark_queue_offset() + PtrQueue::byte_offset_of_active());
   const int q_index  = (int) in_bytes(JavaThread::satb_mark_queue_offset() + PtrQueue::byte_offset_of_index());
   const int q_buf    = (int) in_bytes(JavaThread::satb_mark_queue_offset() + PtrQueue::byte_offset_of_buf());
+
+  BasicBlock* entry = GetInsertBlock();  // the block being built, see above
+  const unsigned first = (unsigned) entry->size();
 
   BasicBlock* log     = function()->CreateBlock("satb_log");
   BasicBlock* index   = function()->CreateBlock("satb_index");
@@ -1087,16 +1133,24 @@ void YuhuBuilder::CreateG1PreBarrier(Value* thread, Value* field) {
   CreateBr(done);
 
   SetInsertPoint(done);
+
+  // `done` is the join the caller keeps emitting into, so it is not part of the
+  // region; the branch that left `entry` is (see stamp_barrier_region).
+  BasicBlock* region_body[] = { log, index, push, runtime };
+  stamp_barrier_region(rid, entry, first, region_body, /*entry_branches_into_region=*/true);
 }
 
 // Remembered-set post barrier for a store of new_val at field.
 void YuhuBuilder::CreateG1PostBarrier(BarrierSet* bs, Value* thread,
-                                     Value* field, Value* new_val) {
+                                     Value* field, Value* new_val, unsigned rid) {
   CardTableModRefBS* ctbs = (CardTableModRefBS*) bs;
   // JavaThread's inlined dirty-card PtrQueue, as in
   // MacroAssembler::g1_write_barrier_post.
   const int q_index = (int) in_bytes(JavaThread::dirty_card_queue_offset() + PtrQueue::byte_offset_of_index());
   const int q_buf   = (int) in_bytes(JavaThread::dirty_card_queue_offset() + PtrQueue::byte_offset_of_buf());
+
+  BasicBlock* entry = GetInsertBlock();  // the block being built, see above
+  const unsigned first = (unsigned) entry->size();
 
   BasicBlock* not_null = function()->CreateBlock("g1pb_not_null");
   BasicBlock* card     = function()->CreateBlock("g1pb_card");
@@ -1116,10 +1170,6 @@ void YuhuBuilder::CreateG1PostBarrier(BarrierSet* bs, Value* thread,
       region_diff,
       LLVMValue::intptr_constant(HeapRegion::LogOfHRGrainBytes), "g1_cross_regions");
   CreateCondBr(CreateICmpNE(cross, LLVMValue::intptr_constant(0)), not_null, done);
-  mark_barrier_inst(store_int);
-  mark_barrier_inst(val_int);
-  mark_barrier_inst(region_diff);
-  mark_barrier_inst(cross);
 
   // Crosses regions, storing NULL?
   SetInsertPoint(not_null);
@@ -1134,8 +1184,6 @@ void YuhuBuilder::CreateG1PostBarrier(BarrierSet* bs, Value* thread,
       CreateIntToPtr(LLVMValue::intptr_constant((intptr_t) ctbs->byte_map_base),
                      PointerType::getUnqual(YuhuType::jbyte_type()), "g1_card_table"),
       card_index, "g1_card_addr");
-  mark_barrier_inst(card_index);
-  mark_barrier_inst(card_addr);
   // The young value means the card is already in the remembered set.
   LoadInst* young = CreateLoad(YuhuType::jbyte_type(), card_addr, "g1_card_young");
   young->setVolatile(true);   // do not let the two reads below collapse into one
@@ -1189,6 +1237,12 @@ void YuhuBuilder::CreateG1PostBarrier(BarrierSet* bs, Value* thread,
   CreateBr(done);
 
   SetInsertPoint(done);
+
+  // Same shape as the SATB barrier above: `done` is the caller's join, everything
+  // between the entry block's region nodes and `done` is the region (see
+  // stamp_barrier_region).
+  BasicBlock* region_body[] = { not_null, card, dirty, index, push, runtime };
+  stamp_barrier_region(rid, entry, first, region_body, /*entry_branches_into_region=*/true);
 }
 #endif // INCLUDE_ALL_GCS
 

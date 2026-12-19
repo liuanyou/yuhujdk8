@@ -292,10 +292,39 @@ class YuhuBuilder : public llvm::IRBuilder<> {
   // Barrier internals, one kind each; called through the two entry points
   // above.  They create their own basic blocks and leave the insertion point
   // in the join block, so the caller keeps emitting into straight-line code.
-  void CreateCardTablePostBarrier(BarrierSet* bs, llvm::Value* field);
-  void CreateG1PreBarrier(llvm::Value* thread, llvm::Value* field);
+  //
+  // `rid` is the region id minted by the entry point; every node the emitter
+  // stamps with it (see stamp_barrier_region below).
+  void CreateCardTablePostBarrier(BarrierSet* bs, llvm::Value* field, unsigned rid);
+  void CreateG1PreBarrier(llvm::Value* thread, llvm::Value* field, unsigned rid);
   void CreateG1PostBarrier(BarrierSet* bs, llvm::Value* thread,
-                           llvm::Value* field, llvm::Value* new_val);
+                           llvm::Value* field, llvm::Value* new_val, unsigned rid);
+
+  // One id per emitted barrier region, unique across the module.  Must not be a
+  // per-builder counter: YuhuInlineEntryCacher/AlwaysInliner merge an inlinee's
+  // blocks into the caller's function, where two colliding ids would let
+  // YuhuEscapeAnalysisPass erase a live object's remembered-set card along with
+  // the scalarized one's.  Same reasoning as do_new's alloc_id.
+  static unsigned next_barrier_region_id();
+
+  // Tag every node of one barrier region with `yuhu.write_barrier = !{i32 rid}`:
+  // the nodes the emitter added to `Entry` from instruction index `First` on
+  // (its address arithmetic, thread-field loads and card stores), the blocks in
+  // `Body` in full, and -- when the barrier leaves the caller's block through a
+  // branch of its own (`EntryBranchesIntoRegion`, i.e. the G1 and SATB shapes) --
+  // that branch too.  The card-table barrier is straight-line, so its entry
+  // terminator belongs to the program and stays untagged.
+  //
+  // Stamping the region as a *set* rather than picking out the arithmetic nodes is
+  // what makes the escape analysis able to delete it: scalarReplace step 0 refuses
+  // to rewrite a reference store unless it can prove it has every node the store's
+  // barrier grew, and one untagged node inside the region (the queue push of a
+  // stack-derived card address, say) is a live GC bug instead of a lost
+  // optimization.  YuhuEscapeAnalysisPass therefore treats a tagged node as
+  // address bookkeeping (isBarrierInst) *and* as deletable.
+  void stamp_barrier_region(unsigned rid, llvm::BasicBlock* entry, unsigned first,
+                            llvm::ArrayRef<llvm::BasicBlock*> body,
+                            bool entry_branches_into_region);
 
   // Plain call to a JRT_LEAF C function, same convention as the VerifyOops
   // sites: no statepoint, no OopMap, no gc-live contribution, and the site is

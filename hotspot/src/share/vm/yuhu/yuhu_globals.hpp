@@ -118,11 +118,10 @@
   product(bool, YuhuEscapeAnalysis, false,                                    \
           "At the optimized tier, run a custom escape-analysis pass over the "  \
           "post-inlining, pre-RS4GC IR to classify each 'new' allocation as "    \
-          "NoEscape / ArgEscape / GlobalEscape.  Currently reports the "         \
-          "classification only; it is the shared analysis that will gate the "   \
-          "later scalar-replacement transform turning non-escaping "             \
-          "primitive-field allocations into stack values so they never become "  \
-          "GC roots.  Off by default.")                                        \
+          "NoEscape / ArgEscape / GlobalEscape.  Analysis alone: it mutates "      \
+          "nothing until YuhuScalarReplacement is turned on as well, which rewrites " \
+          "the classified non-escaping allocations into stack values so they never "  \
+          "become GC roots.  Off by default.")                                    \
                                                                               \
   develop(bool, YuhuTraceEscapeAnalysis, false,                               \
           "Print per-method, per-allocation escape-analysis verdicts and the "   \
@@ -148,15 +147,24 @@
           "initializer and whether may_be_inlinable accepted it under "         \
           "YuhuInlineInitializers.")                                            \
                                                                               \
-  /* escape analysis: scalar replacement (M3) */                              \
+  /* escape analysis: scalar replacement (M3 primitive-only, M4 reference fields) */       \
   product(bool, YuhuScalarReplacement, false,                                 \
           "When YuhuEscapeAnalysis is also on, transform NoEscape "             \
-          "primitive-only allocations into a stack alloca plus SROA, "          \
+          "allocations into a stack alloca plus SROA, "                         \
           "eliminating the heap object, its TLAB/Eden bump and its slow-path "  \
-          "new_instance call so the allocation never becomes a GC root.  Only "  \
-          "allocations whose own-field stores are all non-pointer (primitive "   \
-          "fields) are rewritten; reference-field objects are left heap- "       \
-          "allocated because the collector must still trace their fields.  "    \
+          "new_instance call so the allocation never becomes a GC root.  "       \
+          "Allocations whose own-field stores are all non-pointer (primitive "   \
+          "fields) are always rewritten.  A reference-field object is rewritten " \
+          "too, but only when the transform can account for every reference field: "  \
+          "the write-barrier regions of its reference stores are erased from the IR "  \
+          "(a leftover ptrtoint of the field address is what stops SROA from promoting "  \
+          "the stack object) and its reference stores become stack traffic.  A "  \
+          "self-referential store, a reference field that is read but never "     \
+          "written, an access whose offset is not a constant and a barrier region "  \
+          "the pass cannot prove it owns each keep the object heap-allocated.  "    \
+          "Reference-field mirrors are not yet enumerated into the deopt operand "   \
+          "bundle nor claimed as Location::narrowoop homes, so a deoptimization out "  \
+          "of such a frame restores an undefined value for them.  "                  \
           "Requires YuhuEscapeAnalysis; no effect without it.  Off by default.")     \
                                                                                      \
   develop(bool, YuhuTraceScalarReplacement, false,                                   \

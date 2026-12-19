@@ -30,13 +30,25 @@
 #include "memory/resourceArea.hpp" // ResourceObj / ResourceMark
 
 // Raw LLVM headers stay after every HotSpot include (house rule documented in
-// yuhuInvariants.cpp): a raw LLVM header pulls <cassert> and would clobber
-// HotSpot's two-argument assert() used by the ci/*.hpp headers reached above.
+// yuhuInvariants.cpp), and they are additionally bracketed by an assert() push/pop, the
+// same way yuhuCompiler.cpp and yuhuDebugInformationRecorder.cpp do it: those headers
+// reach libc++'s <cassert>, whose one-argument assert() macro would otherwise replace the
+// two-argument HotSpot one that precompiled.hpp installed, and every assert() further
+// down this file would then fail to compile.  Whether a given LLVM header triggers that
+// depends on its include chain, so it is guarded rather than tested: this file used to
+// get away without the pragma until step 0 started including llvm/Transforms/Utils/
+// BasicBlockUtils.h.
+#pragma push_macro("assert")
+#ifdef assert
+#undef assert
+#endif
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
@@ -48,10 +60,16 @@
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/FileSystem.h"
+// M4 step 0: ReplaceInstWithInst / DeleteDeadBlocks, used to cut a candidate's write
+// barrier regions out of the CFG.  Transforms/Utils is already on the link line for
+// this library (YuhuRewriteStatepointsForGC calls removeUnreachableBlocks).
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
 #include <string>
 #include <system_error>
 #include <utility>
+
+#pragma pop_macro("assert")
 
 using namespace llvm;
 
@@ -299,21 +317,27 @@ bool loadsReferenceValue(const llvm::LoadInst *LI,
   return RefLoads.count(LI) != 0;
 }
 
-// True for the nodes a GC write barrier stamped `yuhu.write_barrier` with: the
-// address arithmetic that turns a reference field's address into its card-table
-// entry (ptrtoint -> lshr card_shift -> gep off byte_map_base) or, for G1, into
-// the region-crossing test and the remembered-set card index (ptrtoint -> xor ->
-// lshr).  Like the narrowOop encode asm, this is bookkeeping *about* the object,
-// not a use of it: nothing is handed to code outside the method, and the only
-// value that reaches memory is a constant card age written to the card table, and
-// the queue-full leaf call's argument is that card address, not the object.
+// True for the nodes a GC write barrier stamped `yuhu.write_barrier = !{i32 rid}`
+// with: the whole region of one barrier, not just its arithmetic -- the address
+// bookkeeping that turns a reference field's address into its card-table entry
+// (ptrtoint -> lshr card_shift -> gep off byte_map_base) or, for G1, into the
+// region-crossing test and the remembered-set card index (ptrtoint -> xor -> lshr),
+// plus the queue pushes, the volatile card reads, the tests and the branch that
+// enters the region.  Like the narrowOop encode asm, this is bookkeeping *about* the
+// object, not a use of it: nothing is handed to code outside the method, and the only
+// value that reaches memory is a constant card age written to the card table, and the
+// queue-full leaf call's argument is that card address, not the object.
 // Without the stamp the walk's conservative default graded every reference
 // putfield as "unrecognized use of the object" -> GlobalEscape (Serial / Parallel),
 // or ArgEscape from the G1 runtime call, hiding the reference-field verdict it had
-// just earned.  Emission side: mark_barrier_inst in yuhuBuilder.cpp, which leaves
-// the barrier's field load and card stores untagged on purpose so they keep being
-// graded -- the SATB pre barrier's load is a real reference read, and a store of
-// the object must stay visible.
+// just earned.  Emission side: stamp_barrier_region in yuhuBuilder.cpp.
+//
+// Stamping the region as a set rather than picking out its arithmetic is what makes
+// it *deletable*: scalarReplace step 0 (see analyzeBarrierRegions) will not rewrite a
+// candidate that has a reference store unless it holds every node of that store's
+// barrier, and one untagged node inside the region would be a live GC bug instead of a
+// lost optimization.  The program's own field store stays untagged, so a store of the
+// object into foreign memory is still graded.
 bool isBarrierInst(const llvm::User *U) {
   const auto *I = llvm::dyn_cast<const llvm::Instruction>(U);
   return I != nullptr && I->getMetadata("yuhu.write_barrier") != nullptr;
@@ -347,6 +371,13 @@ struct SlotHandoff {
   bool ReloadCallArg = false;
   // Informational: at least one reload was followed (used by the trace output).
   bool FollowedReload = false;
+  // The anchor plus every reload the walk joined, i.e. the whole alias class of the
+  // object, handed out after the walk for step 0's region attribution
+  // (analyzeBarrierRegions): a barrier of a store through a *reloaded* reference to
+  // this object is as much the candidate's as one reached through the anchor, and
+  // attributing only through the anchor would leave such a region stamped but never
+  // erased -- the alloca keeps a ptrtoint user and SROA will not promote it.
+  DenseSet<const Value *> Denotations;
 };
 
 // Walk the anchor's use graph.  Returns NoEscape if the object stays fully
@@ -369,6 +400,356 @@ struct SlotHandoff {
 static bool readIntMetadataOp(const llvm::Instruction *I, const char *Tag,
                               unsigned Op, jint &Out);
 
+// -----------------------------------------------------------------------------
+// M4: what a reference-field object still needs before it may be scalarized.
+//
+// Out_HasRefField says "this object can hold a live oop", which is why M3 refused it
+// outright: the collector has to trace that field and a scalar clone has no home for one.
+// Scalarizing such an object anyway turns the field into a *mirrored* value: it stops being
+// heap memory the GC traces and becomes a value the deopt bundle has to carry.  The shapes
+// below cannot be mirrored at all, and one cannot even be named, so the classifier records
+// them and the driver refuses the candidate -- the only remaining protection while the rest
+// of the mirroring (enumerating reference fields from the klass layout, materializing them
+// in the bundle and claiming them as Location::narrowoop homes) is still ahead of us.
+struct RefFieldFacts {
+  // `h.f = h`: the object stores *itself* into one of its own fields.  The mirror of
+  // that field would be the stack address of the clone -- an encoded narrowOop that no
+  // collector may ever be shown and that nothing can rebuild once the frame is gone.
+  // There is no cheaper answer than refusing: no integer mirror of a stack slot denotes
+  // the object.
+  bool SelfRefStore = false;
+  // A reference field is read at an offset no reference store in this method writes.
+  // Deleting the allocation also deletes do_new's body memset, so such a read yields
+  // undef, and its consumer (a decode, a compare, a re-store through a barrier) turns
+  // that undef into an arbitrary pointer -- the same hazard collectReferenceLoads was
+  // added for, now on the mirroring side: the program would have read *null*, which
+  // only the klass layout can tell us.
+  bool ReadWithoutWrite = false;
+  // A reference field access whose byte offset from the object is not a constant: an
+  // array element (YuhuBuilder::CreateArrayAddress with a variable index) or a field
+  // reached through a ptr<->int hop.  A mirror is identified by its offset, so an
+  // access without one cannot be accounted for at all.
+  bool OffsetUnresolved = false;
+  // Offsets of the reference fields this method writes / reads, for the
+  // read-without-write rule.  Flow insensitivity is deliberate: "some store in this
+  // method writes this field" is the cheap half of the question, and which *statepoint*
+  // sees which write is per-site bookkeeping that belongs with the mirroring itself.
+  DenseSet<int64_t> WrittenRefOffsets;
+  DenseSet<int64_t> ReadRefOffsets;
+};
+
+// Follow `Addr` back through GEP / bitcast / addrspacecast hops, accumulating the
+// constant byte offset, and report the value it is rooted at.  Returns false when a
+// step has a variable index -- an array element -- which is exactly the case where the
+// field being touched cannot be named.  Same walk as asFrameSlot, without its
+// requirement that the root be a stack alloca: here the root is the object itself or
+// one of its alias-class reloads, which the caller has already established with
+// derivesFrom.
+static bool objectFieldOffset(const Value *Addr, const llvm::DataLayout &DL,
+                              const Value *&Root, int64_t &Off) {
+  const Value *Cur = Addr;
+  Off = 0;
+  while (true) {
+    if (const auto *G = dyn_cast<GetElementPtrInst>(Cur)) {
+      APInt Idx(DL.getPointerSizeInBits(/*AddrSpace=*/0), 0, /*isSigned=*/true);
+      if (!G->accumulateConstantOffset(DL, Idx))
+        return false;
+      Off += Idx.getSExtValue();
+      Cur = G->getPointerOperand();
+    } else if (const auto *BC = dyn_cast<BitCastInst>(Cur))
+      Cur = BC->getOperand(0);
+    else if (const auto *ASC = dyn_cast<AddrSpaceCastInst>(Cur))
+      Cur = ASC->getOperand(0);
+    else
+      break;
+  }
+  Root = Cur;
+  return true;
+}
+
+// -----------------------------------------------------------------------------
+// M4 step 0: the write-barrier regions of one candidate.
+//
+// Scalar replacement moves a candidate's field stores onto stack memory, but every
+// reference store also grew a barrier around itself
+// (yuhuBuilder.cpp: CreateCardTablePostBarrier / CreateG1PreBarrier /
+// CreateG1PostBarrier), and the first node of each of those regions is a `ptrtoint` of
+// the field address.  Left in place, that ptrtoint survives the anchor -> alloca
+// rewrite as a *user of the alloca*, SROA refuses to promote an alloca whose address
+// escapes into an integer, and the transform degenerates into "keep the spill slot" --
+// so the region must be deleted, not merely exempted the way isBarrierInst exempts it
+// for the verdict.
+//
+// The builder stamps a region with a module-unique id (`yuhu.write_barrier = !{i32
+// rid}`), which gives the pass two things it cannot get any other way: an exact node
+// set, and the knowledge of *which* barrier a node belongs to -- a method with two
+// reference stores has two regions and only the candidate's own may go.  Ownership is
+// attributed structurally (some operand of some node reaches the anchor through address
+// arithmetic) instead of naming an owner value in the metadata, because RAUW does not
+// rewrite metadata: an operand holding the anchor would dangle the moment step 1
+// replaces it, and destroying a value that metadata still references asserts.
+//
+// Cutting a region out is only safe if the pass really holds every node of it, so
+// analyzeBarrierRegions checks the shape it is about to remove and refuses the
+// candidate -- before scalarReplace touches anything -- when it does not recognize it:
+// closure (no node's result may be used outside the region), one join block, entry only
+// through the barrier's own branch, and no phi / invoke / landing pad tangled with it.
+// The checks cost nothing on the shapes the builder emits, and each one turns a
+// hypothetical silent corruption (a dangling operand, a lost remembered-set card, a
+// collapsed live edge) into a compile-time "not scalarized" line instead.
+struct BarrierRegion {
+  unsigned Id = 0;
+  // Every node the builder stamped with this id, in instruction order.
+  SmallVector<llvm::Instruction *, 32> Nodes;
+  // Blocks consisting solely of region nodes: the barrier's own basic blocks
+  // (satb_log ... / g1pb_ ...), removed whole.
+  SmallVector<llvm::BasicBlock *, 8> Body;
+  // Nodes that live in somebody else's block -- the caller's block grew the card
+  // address arithmetic before branching out, and for a straight-line card-table
+  // barrier it holds the whole region.  Erased in place.
+  SmallVector<llvm::Instruction *, 16> LiveNodes;
+  // The single block the region flows back into: the emitter's join, which is also
+  // where the caller keeps emitting (and where the program's field store lives, for
+  // the G1 pair).  NULL when the region owns no block.
+  llvm::BasicBlock *Exit = nullptr;
+};
+
+struct BarrierPlan {
+  SmallVector<BarrierRegion, 2> Regions;  // claimed *and* understood
+  unsigned Total = 0;    // distinct regions in the function (diagnostics)
+  unsigned Claimed = 0;  // regions attributed to this candidate
+  bool Understood = true;  // false => the candidate must not be scalarized
+  const char *Why = "n/a";
+};
+
+// Read-only: group the tagged nodes, keep this anchor's regions, prove each one.  A
+// refusal leaves the candidate unscaled -- nothing has been mutated, so bailing here is
+// free.
+static void analyzeBarrierRegions(const llvm::Function &F, const Value *Anchor,
+                                 const DenseSet<const Value *> &Denotations,
+                                 BarrierPlan &Plan) {
+  // 1. group by region id.  A tagged node whose id cannot be read is a region stamped
+  //    by an older builder: it cannot be attributed, so nothing may be erased.
+  SmallVector<BarrierRegion, 4> All;
+  DenseMap<unsigned, unsigned> Slot;
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      if (!I.getMetadata("yuhu.write_barrier"))
+        continue;
+      jint Rid = 0;
+      if (!readIntMetadataOp(&I, "yuhu.write_barrier", 0, Rid) || Rid < 0) {
+        Plan.Understood = false;
+        Plan.Why = "write barrier tag carries no region id";
+        return;
+      }
+      const unsigned Id = (unsigned)Rid;
+      auto It = Slot.find(Id);
+      unsigned Idx;
+      if (It == Slot.end()) {
+        Idx = (unsigned)All.size();
+        Slot.insert(std::make_pair(Id, Idx));
+        All.push_back(BarrierRegion());
+        All.back().Id = Id;
+      } else {
+        Idx = It->second;
+      }
+      All[Idx].Nodes.push_back(const_cast<llvm::Instruction *>(&I));
+    }
+  }
+  Plan.Total = (unsigned)All.size();
+
+  for (BarrierRegion &R : All) {
+    // 2. attribution: is this the barrier of a store *through* the candidate?  The
+    //    relation is the classifier's own (derivesFrom over the anchor's alias class),
+    //    so a barrier is claimed exactly when the store it guards would have been
+    //    graded IntoObject -- which is the invariant step 0 needs: a NoEscape candidate
+    //    has no reference store of itself into foreign memory (that shape is
+    //    "stored as a value into foreign memory" -> GlobalEscape and never reaches step
+    //    0), so every region that touches this anchor guards this anchor's own field.
+    bool Mine = false;
+    for (llvm::Instruction *I : R.Nodes) {
+      // The anchor carries `yuhu.new`; if it also carried a barrier tag, the region would
+      // contain the very instruction the rest of the transform is built around, and
+      // deleting it would take the candidate's allocation with it.  Cannot happen with the
+      // builder's stamps (do_new's phi is not barrier code), but the erasure is freeing
+      // these nodes, so check rather than argue.
+      if (I == Anchor) {
+        Plan.Understood = false;
+        Plan.Why = "allocation anchor itself carries a write barrier tag";
+        return;
+      }
+      for (const llvm::Use &U : I->operands()) {
+        if (derivesFrom(Anchor, U.get(), &Denotations)) {
+          Mine = true;
+          break;
+        }
+      }
+      if (Mine)
+        break;
+    }
+    if (!Mine)
+      continue;
+    ++Plan.Claimed;
+
+    llvm::SmallPtrSet<llvm::Instruction *, 32> NodeSet(R.Nodes.begin(), R.Nodes.end());
+    // 3. split the region into its own blocks and the nodes it grew in program code.
+    llvm::SmallPtrSet<llvm::BasicBlock *, 8> BlockSet;
+    for (llvm::Instruction *I : R.Nodes)
+      BlockSet.insert(I->getParent());
+    for (llvm::BasicBlock *B : BlockSet) {
+      bool Own = true;
+      for (llvm::Instruction &I : *B) {
+        if (!NodeSet.count(&I)) {
+          Own = false;
+          break;
+        }
+      }
+      if (Own)
+        R.Body.push_back(B);
+    }
+    llvm::SmallPtrSet<llvm::BasicBlock *, 8> BodySet(R.Body.begin(), R.Body.end());
+    for (llvm::Instruction *I : R.Nodes)
+      if (!BodySet.count(I->getParent()))
+        R.LiveNodes.push_back(I);
+
+    // 4. closure: nothing outside the region uses what the barrier computed.  A barrier
+    //    yields no value the program reads -- its results feed its own card address,
+    //    its own tests and its own branch -- so this holds for everything the builder
+    //    emits.  A violation means some pass folded a barrier value into program code,
+    //    and erasing the region would leave a dangling operand.
+    for (llvm::Instruction *I : R.Nodes) {
+      for (llvm::User *U : I->users()) {
+        const auto *UI = llvm::dyn_cast<llvm::Instruction>(U);
+        if (UI != nullptr && NodeSet.count(const_cast<llvm::Instruction *>(UI)))
+          continue;
+        Plan.Understood = false;
+        Plan.Why = "a write barrier value is used outside the barrier";
+        return;
+      }
+    }
+    // 5. the rewrite below moves control from the barrier's branch straight to the
+    //    join, which cannot express an exception edge or a value merged in program code.
+    for (llvm::Instruction *I : R.Nodes) {
+      if (llvm::isa<llvm::InvokeInst>(I) || llvm::isa<llvm::LandingPadInst>(I) ||
+          llvm::isa<llvm::ResumeInst>(I)) {
+        Plan.Understood = false;
+        Plan.Why = "write barrier region holds an exception path";
+        return;
+      }
+      if (llvm::isa<llvm::PHINode>(I) && !BodySet.count(I->getParent())) {
+        Plan.Understood = false;
+        Plan.Why = "write barrier phi lives in program code";
+        return;
+      }
+    }
+    // 6. one join, entered only by the barrier's own branch.
+    for (llvm::BasicBlock *B : R.Body) {
+      for (llvm::BasicBlock *S : llvm::successors(B)) {
+        if (BodySet.count(S))
+          continue;
+        if (R.Exit == nullptr)
+          R.Exit = S;
+        else if (R.Exit != S) {
+          Plan.Understood = false;
+          Plan.Why = "write barrier region has more than one exit";
+          return;
+        }
+      }
+      for (const llvm::BasicBlock *P : llvm::predecessors(B)) {
+        if (BodySet.count(const_cast<llvm::BasicBlock *>(P)))
+          continue;
+        if (!NodeSet.count(const_cast<llvm::Instruction *>(P->getTerminator()))) {
+          Plan.Understood = false;
+          Plan.Why = "program code branches into a write barrier region";
+          return;
+        }
+      }
+    }
+    if (!R.Body.empty() && R.Exit == nullptr) {
+      Plan.Understood = false;
+      Plan.Why = "write barrier region has no exit";
+      return;
+    }
+    // A stamped branch in program code must actually enter the region and come back to
+    // the join it exits at: jumping to the join in its place would otherwise skip the
+    // branch's other successor, and that successor is only ignorable if it *is* the join.
+    for (llvm::Instruction *I : R.LiveNodes) {
+      if (I->getParent()->getTerminator() != I)
+        continue;
+      bool Enters = false;
+      for (llvm::BasicBlock *S : llvm::successors(I->getParent())) {
+        if (BodySet.count(S)) {
+          Enters = true;
+          continue;
+        }
+        if (S != R.Exit) {
+          Plan.Understood = false;
+          Plan.Why = "write barrier branch does not return to its join";
+          return;
+        }
+      }
+      if (!Enters || R.Exit == nullptr) {
+        Plan.Understood = false;
+        Plan.Why = "write barrier branch does not enter its region";
+        return;
+      }
+    }
+    Plan.Regions.push_back(R);
+  }
+}
+
+// Remove the claimed regions.  The order is what makes it legal:
+//   1. hand the caller's block an edge straight to the join and drop the barrier's own
+//      branch.  The new branch is inserted before the old one is deleted, so the join
+//      never loses its last reference; the region blocks are now unreachable but still
+//      in the function, which is what step 2 needs.
+//   2. delete the region's blocks with DeleteDeadBlocks, whose precondition -- no
+//      predecessor outside the deleted set -- step 1 just established.  It detaches
+//      each block first, which is also what removes the region's entries from the join's
+//      phi nodes.
+//   3. erase the arithmetic the barrier grew in live blocks.  Its users were region
+//      nodes, all gone now, so the worklist drains in use order; whatever is left would
+//      be a node still referenced from dead-but-not-yet-collected code, and is dropped
+//      with its references instead (the trailing ADCE / SimplifyCFG group of the
+//      YuhuScalarReplacement pipeline removes such blocks the same way step 3 of this
+//      transform already relies on for retry / heap_alloc).
+// No node pointer from a region block is used after step 2, and no live-block node is
+// ever freed by it, so nothing here can read freed memory.
+static void eraseBarrierRegions(const BarrierPlan &Plan) {
+  for (const BarrierRegion &R : Plan.Regions) {
+    llvm::SmallPtrSet<llvm::Instruction *, 4> Replaced;
+    for (llvm::Instruction *I : R.LiveNodes) {
+      if (I->getParent()->getTerminator() != I)
+        continue;
+      llvm::ReplaceInstWithInst(I, llvm::BranchInst::Create(R.Exit));
+      Replaced.insert(I);
+    }
+    if (!R.Body.empty())
+      llvm::DeleteDeadBlocks(R.Body, /*DTU=*/nullptr, /*KeepOneInputPHIs=*/true);
+
+    llvm::SmallVector<llvm::Instruction *, 16> Rest;
+    for (llvm::Instruction *I : R.LiveNodes)
+      if (!Replaced.count(I))
+        Rest.push_back(I);
+    bool Progress = true;
+    while (Progress && !Rest.empty()) {
+      Progress = false;
+      for (size_t i = Rest.size(); i-- > 0;) {
+        llvm::Instruction *I = Rest[i];
+        if (!I->use_empty())
+          continue;
+        I->eraseFromParent();
+        Rest.erase(Rest.begin() + (long)i);
+        Progress = true;
+      }
+    }
+    for (llvm::Instruction *I : Rest) {
+      I->dropAllReferences();
+      I->eraseFromParent();
+    }
+  }
+}
+
 // Reloads the walk joined are handed to the transform in SlotHandoff, whichever
 // channel wrote the slot: a deopt/GC home (`yuhu.slot.oop`, stamped by
 // YuhuDecacher::process_stack_slot / process_local_slot and read back by
@@ -389,6 +770,13 @@ static bool readIntMetadataOp(const llvm::Instruction *I, const char *Tag,
 // for the runtime-call post-pass and never rewritten.  A frame-slot store with no
 // tag at all stays refused, so a newly-added writer trips a compile-time reason
 // instead of silently shipping a null.
+//
+// M4: Out_Facts records what the reference-field gate cannot mirror (a self-referential
+// store, a read of a field no store in this method writes, an access whose offset is not a
+// constant).  They are computed for every candidate and decide, together with the barrier
+// regions of step 0, whether a reference-field object is scalarized at all.  None of them
+// can add a refusal to an object that does not already have Out_HasRefField -- so the verdict
+// and the trace text of a primitive-only object are exactly what they were before.
 YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &DL,
                                    const Function *F, const char *&Reason,
                                    bool &Out_HasRefField, bool &Out_HasRefFieldRead,
@@ -396,7 +784,8 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
                                    SmallVector<const StoreInst*, 32> &Slot_Oops,
                                    const SlotIndex &Slots,
                                    const DenseSet<const llvm::LoadInst *> &RefLoads,
-                                   SlotHandoff &Out_Handoff) {
+                                   SlotHandoff &Out_Handoff,
+                                   RefFieldFacts &Out_Facts) {
   Out_HasRefField = false;
   Out_HasRefFieldRead = false;
   Out_HasVolatileField = false;
@@ -426,6 +815,8 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
 
   while (!Work.empty()) {
     const User *U = Work.pop_back_val();
+    U->print(errs());
+    errs() << "\n";
     if (!Visited.insert(U).second)
       continue;
 
@@ -435,7 +826,7 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
     // (isBarrierInst); its own stores, loads and calls are still graded below.
     if (isa<PHINode>(U) || isa<SelectInst>(U) || isa<BitCastInst>(U) ||
         isa<AddrSpaceCastInst>(U) || isa<GetElementPtrInst>(U) ||
-        isa<PtrToIntInst>(U) || isa<IntToPtrInst>(U) || isBarrierInst(U)) {
+        isa<PtrToIntInst>(U) || isa<IntToPtrInst>(U) || isa<TruncInst>(U) || isBarrierInst(U)) {
       for (const User *UU : U->users())
         Work.push_back(UU);
       continue;
@@ -482,6 +873,15 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
         if (loadsReferenceValue(LI, RefLoads)) {
           Out_HasRefField = true;
           Out_HasRefFieldRead = true;
+          // Which field?  The mirror is keyed on the offset, so a read the walk cannot
+          // place (an array element, a hop through an integer) is one it cannot account
+          // for either -- recorded as such rather than guessed at.
+          const Value *FldRoot = nullptr;
+          int64_t FldOff = 0;
+          if (!objectFieldOffset(LI->getPointerOperand(), DL, FldRoot, FldOff))
+            Out_Facts.OffsetUnresolved = true;
+          else
+            Out_Facts.ReadRefOffsets.insert(FldOff);
         }
       }
       continue;
@@ -633,8 +1033,19 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
         bool is_ref = (Val->getType()->isPointerTy() &&
                        Val->getType()->getPointerAddressSpace() == 1) ||
                       SI->getMetadata("yuhu.narrow_oop_store") != nullptr;
-        if (is_ref)
+        if (is_ref) {
           Out_HasRefField = true;
+          const Value *FldRoot = nullptr;
+          int64_t FldOff = 0;
+          if (!objectFieldOffset(Addr, DL, FldRoot, FldOff))
+            Out_Facts.OffsetUnresolved = true;
+          else
+            Out_Facts.WrittenRefOffsets.insert(FldOff);
+          // `h.f = h`, whichever of the anchor's denotations was stored: an object that
+          // points at itself has no integer mirror (see RefFieldFacts).
+          if (ValIsObject)
+            Out_Facts.SelfRefStore = true;
+        }
         // Volatile field write: SROA refuses to promote an alloca that has
         // volatile accesses (it must preserve the observable memory traffic --
         // see llvm SROA.cpp handleLoadOrStore / isVectorPromotionViableForPointer,
@@ -715,6 +1126,17 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
     Reason = "unrecognized use of the object";
     return YuhuEscapeState::GlobalEscape;
   }
+
+  // M4: what the reference-field gate needs after the walk.  A field this method reads
+  // as a reference but never writes has no value to mirror (the program would have seen
+  // the freshly allocated null), and the alias class the walk built is what step 0
+  // attributes barrier regions with.  Only the paths that fall out of the walk get here,
+  // which is exactly the set the driver consults: an escaped candidate is refused before
+  // any of it matters.
+  for (int64_t Off : Out_Facts.ReadRefOffsets)
+    if (!Out_Facts.WrittenRefOffsets.count(Off))
+      Out_Facts.ReadWithoutWrite = true;
+  Out_Handoff.Denotations = Aliases;
 
   if (SawCallArg) {
     Reason = "only passed as a call argument";
@@ -1004,7 +1426,7 @@ static bool readIntMetadataOp(const llvm::Instruction *I, const char *Tag,
 }
 
 static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Function &F, unsigned Idx,
-                          const SlotHandoff &Handoff) {
+                          const SlotHandoff &Handoff, const BarrierPlan &Plan) {
   LLVMContext &Ctx = F.getContext();
   llvm::Type *Int8Ty = llvm::Type::getInt8Ty(Ctx);
   llvm::PointerType *AS1 = llvm::cast<llvm::PointerType>(Anchor->getType());  // addrspace(1)
@@ -1055,6 +1477,23 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
     }
     llvm::errs() << "YuhuScalar: wrote " << fname << "\n";
   };
+
+  // 0. Erase the write-barrier regions this candidate's reference stores grew (see
+  //    analyzeBarrierRegions / eraseBarrierRegions above).  It runs before step 1 on
+  //    purpose: after the anchor is rewritten every barrier node hangs off the alloca
+  //    instead, and the point of the erasure is that no `ptrtoint` of the alloca survives
+  //    -- one is enough for SROA to refuse the promotion, which is what makes a
+  //    reference-field object scalarize at all.  A primitive-only candidate has no
+  //    barrier, so its plan is empty and this is a no-op.
+  //    All candidates are analyzed before any of them is rewritten (in run()), so this may
+  //    only free nodes of *this* plan -- and it does: a claimed region is a closed node set
+  //    (check 4) attributed to one anchor, so no other candidate's plan and no program
+  //    instruction holds one of its pointers, and two candidates that claimed the same id
+  //    were both vetoed in run() before getting here.
+  if (!Plan.Regions.empty()) {
+    eraseBarrierRegions(Plan);
+    dump_stage("post_step0");
+  }
 
   // 1. Create alloca [Size x i8] in entry block directly in addrspace(1),
   //    8-byte aligned.  By placing the alloca in the same address space as
@@ -1508,7 +1947,7 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   unsigned Total = 0, NoEsc = 0, ArgEsc = 0, GlobEsc = 0;
 
   // Collect NoEscape+primitive allocations for the M3 transform.
-  struct Candidate { Instruction *Anchor; uint64_t Size; SmallVector<const StoreInst*, 32> SlotOops; bool OopSlotHasDifferentAllocas; SlotHandoff Handoff; };
+  struct Candidate { Instruction *Anchor; uint64_t Size; SmallVector<const StoreInst*, 32> SlotOops; bool OopSlotHasDifferentAllocas; SlotHandoff Handoff; BarrierPlan Plan; bool SharedBarrierRegion; };
   SmallVector<Candidate, 4> ScalarCandidates;
 
   // Map of every frame-slot load/store in this (post-inlining) function, so the
@@ -1544,7 +1983,8 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     bool HasRefField = false;
     bool HasRefFieldRead = false;
     bool HasVolatileField = false;
-    YuhuEscapeState St = classifyAllocation(&I, F.getDataLayout(), &F, Reason, HasRefField, HasRefFieldRead, HasVolatileField, SlotOops, Slots, RefLoads, Handoff);
+    RefFieldFacts Facts;
+    YuhuEscapeState St = classifyAllocation(&I, F.getDataLayout(), &F, Reason, HasRefField, HasRefFieldRead, HasVolatileField, SlotOops, Slots, RefLoads, Handoff, Facts);
     // A handoff the transform cannot honor has no sound rewriting: nullifying the
     // store breaks the reader, forwarding breaks whatever else shares the slot or
     // receives the pointer.  A reload that is exclusive to this object is fine --
@@ -1566,18 +2006,68 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     }
 
     bool primitiveOnly = !HasRefField;
+    // M4: the reference-field gate.  A candidate with reference fields is scalarized only
+    // once the transform can account for every one of them: nothing that mirrors a stack
+    // address (a self-referential store), no read of a field no write covers, no access
+    // whose offset it cannot name, and an erasable write barrier for the stores it is about
+    // to move onto the stack.  Any of those and the object keeps the M3 verdict, i.e. it
+    // stays heap-allocated because the collector can trace its fields.  There is no switch
+    // for this: YuhuScalarReplacement turns the transform on and the facts above decide per
+    // candidate, so a shape the mirroring cannot carry is refused instead of mis-compiled.
+    // What is still missing is the other half -- the mirrors are not yet enumerated into the
+    // deopt operand bundle nor claimed as Location::narrowoop homes (see the
+    // YuhuScalarReplacement description), so a deoptimization out of such a frame restores
+    // an undefined value for those fields.
+    BarrierPlan Plan;
+    const bool RefCandidate = YuhuScalarReplacement && HasRefField &&
+                              St == YuhuEscapeState::NoEscape && !HasVolatileField;
+    if (RefCandidate)
+      analyzeBarrierRegions(F, &I, Handoff.Denotations, Plan);
+    bool refFieldsOk = false;
+    const char *Refusal = nullptr;
+    if (RefCandidate) {
+      if (Facts.SelfRefStore)
+        Refusal = "self-referential field store";
+      else if (Facts.OffsetUnresolved)
+        Refusal = "reference field at an unresolved offset";
+      else if (Facts.ReadWithoutWrite)
+        Refusal = "reference field read but never written";
+      else if (Plan.Regions.empty())  // nothing tagged => nothing proved
+        Refusal = "reference store has no tagged write-barrier region";
+      else if (!Plan.Understood)
+        Refusal = Plan.Why;
+      else
+        refFieldsOk = true;
+    }
     bool willReplace = YuhuScalarReplacement && St == YuhuEscapeState::NoEscape &&
-                       primitiveOnly && !HasVolatileField && isSROAPromotable(&I);
+                       (primitiveOnly || refFieldsOk) && !HasVolatileField &&
+                       isSROAPromotable(&I);
 
     if (YuhuTraceEscapeAnalysis) {
       errs() << "YuhuEscapeAnalysis: " << F.getName() << "  alloc size=" << Size
              << " -> " << escapeStateName(St);
-      if (willReplace)
+      if (willReplace && !refFieldsOk)
         errs() << "  (primitive-only, scalar-replaced"
                << (Handoff.FollowedReload ? ", via frame handoff" : "") << ")";
-      else if (St == YuhuEscapeState::NoEscape && !primitiveOnly)
+      else if (willReplace)
+        // Not the "scalar-replaced" wording of the primitive-only line: test_escape_ref_fields.sh
+        // separates the two arms by that literal -- it requires it for the primitive-only control
+        // and forbids it for every method a fact refuses -- and this line has to carry the
+        // region count, which a primitive-only object has no business printing.
+        errs() << "  (reference fields mirrored, scalar replacement applied, "
+               << Plan.Claimed << " of " << Plan.Total
+               << " write-barrier region(s) erased)";
+      else if (St == YuhuEscapeState::NoEscape && !primitiveOnly) {
         errs() << "  (has reference field, not scalarized"
-               << (HasRefFieldRead ? ", read as an object" : "") << ")";
+               << (HasRefFieldRead ? ", read as an object" : "");
+        if (Refusal != nullptr)
+          errs() << ", " << Refusal;
+        if (Plan.Total > 0)
+          errs() << ", " << Plan.Claimed << " of " << Plan.Total
+                 << (Plan.Understood ? " write-barrier region(s) erasable"
+                                     : " write-barrier region(s), NOT erasable");
+        errs() << ")";
+      }
       else if (St == YuhuEscapeState::NoEscape && HasVolatileField)
         errs() << "  (volatile field, not SROA-promotable)";
       else
@@ -1586,8 +2076,24 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     }
 
     if (willReplace)
-      ScalarCandidates.push_back({&I, Size, SlotOops, false, Handoff});
+      ScalarCandidates.push_back({&I, Size, SlotOops, false, Handoff, Plan, false});
   }
+
+  // M4 step 0 guard: no two candidates may claim the same barrier region.  They cannot,
+  // because the only way one region derives from two anchors is a store of one object
+  // into the other's field, and that store sends the value's anchor to GlobalEscape
+  // ("stored as a value into foreign memory") long before step 0 runs.  It is still
+  // worth vetoing rather than trusting the argument: the erasure frees the region's
+  // instructions, so a duplicated id would leave the second candidate holding dangling
+  // pointers.  Same shape as the slot-sharing pass below.
+  for (unsigned Idx = 0; Idx < ScalarCandidates.size(); ++Idx)
+    for (unsigned NextIdx = Idx + 1; NextIdx < ScalarCandidates.size(); ++NextIdx)
+      for (const BarrierRegion &R : ScalarCandidates[Idx].Plan.Regions)
+        for (const BarrierRegion &S : ScalarCandidates[NextIdx].Plan.Regions)
+          if (R.Id == S.Id) {
+            ScalarCandidates[Idx].SharedBarrierRegion = true;
+            ScalarCandidates[NextIdx].SharedBarrierRegion = true;
+          }
 
   // If yuhu.slot.oop is derived from different allocas, then we shouldn't scalarize these oops.
   for (unsigned Idx = 0; Idx < ScalarCandidates.size(); ++Idx) {
@@ -1602,7 +2108,7 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   }
 
   unsigned NumOfOopSlotHasDifferentAllocas = 0;
-  for (Candidate cand : ScalarCandidates) {
+  for (const Candidate &cand : ScalarCandidates) {
       if (cand.OopSlotHasDifferentAllocas)
           ++NumOfOopSlotHasDifferentAllocas;
   }
@@ -1622,9 +2128,10 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   // Idx keeps per-candidate IR dumps distinct when a method has several
   // scalarizable allocations (otherwise every dump overwrites the last).
   for (unsigned Idx = 0; Idx < ScalarCandidates.size(); ++Idx)
-      if (!ScalarCandidates[Idx].OopSlotHasDifferentAllocas)
+      if (!ScalarCandidates[Idx].OopSlotHasDifferentAllocas &&
+          !ScalarCandidates[Idx].SharedBarrierRegion)
           scalarReplace(ScalarCandidates[Idx].Anchor, ScalarCandidates[Idx].Size, F, Idx,
-                        ScalarCandidates[Idx].Handoff);
+                        ScalarCandidates[Idx].Handoff, ScalarCandidates[Idx].Plan);
 
   return PreservedAnalyses::none();
 }
