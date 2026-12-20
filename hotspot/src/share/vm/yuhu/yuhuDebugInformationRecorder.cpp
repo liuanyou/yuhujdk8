@@ -1102,6 +1102,7 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                                 if (bt == T_LONG) loc_type = Location::lng;
                                 else if (bt == T_DOUBLE) loc_type = Location::dbl;
                                 else if (bt == T_OBJECT || bt == T_ARRAY) loc_type = Location::oop;
+                                else if (bt == T_NARROWOOP) loc_type = Location::narrowoop;
                                 // Build a Location from the StackMapLocation.
                                 // StackMapParser::LocationKind: Register=1, Direct=2, Indirect=3, Constant=4, ConstantIndex=5.
                                 if (sml->kind == static_cast<uint8_t>(StackMapParser::LocationKind::Register)) {

@@ -815,6 +815,7 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
 
   while (!Work.empty()) {
     const User *U = Work.pop_back_val();
+    errs() << "classifyAllocation U -> ";
     U->print(errs());
     errs() << "\n";
     if (!Visited.insert(U).second)
@@ -1317,15 +1318,16 @@ static bool constantOffsetFromAlloca(llvm::Value *Ptr,
 // width-matching BasicType; the recorder's LocationValue builder keys off
 // the width and the deopt blob's read is width-based, so a T_SHORT/T_CHAR
 // or T_BYTE/T_BOOLEAN swap is bit-exact.
-static uint8_t basicTypeFromLLVMType(llvm::Type *T) {
+static uint8_t basicTypeFromLLVMType(llvm::Type *T, bool HasNarrowOopStoreTag) {
   if (T->isFloatTy())  return (uint8_t)T_FLOAT;
   if (T->isDoubleTy()) return (uint8_t)T_DOUBLE;
+  if (T->isPointerTy() && T->getPointerAddressSpace() == 1) return (uint8_t)T_OBJECT; // Used by -UseCompressedOops
   if (T->isIntegerTy()) {
     switch (T->getIntegerBitWidth()) {
       case 1:  return (uint8_t)T_BOOLEAN;
       case 8:  return (uint8_t)T_BYTE;
       case 16: return (uint8_t)T_SHORT;
-      case 32: return (uint8_t)T_INT;
+      case 32: return HasNarrowOopStoreTag ? (uint8_t)T_NARROWOOP : (uint8_t)T_INT; // Used by +UseCompressedOops
       case 64: return (uint8_t)T_LONG;
       default: return (uint8_t)T_ILLEGAL;
     }
@@ -1846,15 +1848,20 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
         auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I);
         if (!SI)
           continue;
+          errs() << "step8 SI -> ";
+          SI->print(errs());
+          errs() << "\n";
         uint64_t Off = 0;
         if (!constantOffsetFromAlloca(SI->getPointerOperand(), Alloca, Off))
           continue;
         if (Off < HeaderSize)
           continue;
         llvm::Type *VT = SI->getValueOperand()->getType();
-        if (!VT->isIntegerTy() && !VT->isFloatTy() && !VT->isDoubleTy())
-          continue;
-        uint8_t BT = basicTypeFromLLVMType(VT);
+        assert(VT->isIntegerTy() || VT->isFloatTy() || VT->isDoubleTy() ||
+               (VT->isPointerTy() && VT->getPointerAddressSpace() == 1) ||
+               SI->getMetadata("yuhu.narrow_oop_store") != nullptr, "Field should have correct type");
+
+        uint8_t BT = basicTypeFromLLVMType(VT, SI->getMetadata("yuhu.narrow_oop_store") != nullptr);
         if (BT == (uint8_t)T_ILLEGAL)
           continue;
         if (!SeenOffsets.insert(Off).second)
