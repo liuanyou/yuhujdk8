@@ -24,9 +24,12 @@ package com.example;
  *                                         comparisons touch it)
  *   escaping           -> GlobalEscape  (putstatic sink = h: stored as a
  *                                         value into foreign memory)
- *   synchronizedHolder -> NOT NoEscape  (monitorenter/exit hand the object
- *                                         to the runtime: at best ArgEscape;
- *                                         lock elision is out of MVP scope)
+ *   synchronizedHolder -> NoEscape but NOT scalar-replaced (lock elision
+ *                                         Phase A: the confined monitor is
+ *                                         decoupled from the escape verdict, so
+ *                                         the lock alone no longer demotes it;
+ *                                         the object still keeps its runtime
+ *                                         lock, so scalarization stays gated off)
  *   localViaCtor       -> NoEscape iff YuhuInlineInitializers is on AND
  *                         YuhuLLVMInlining is on (CtorHolder.<init> inlined,
  *                         v/w stores visible as own-object stores).
@@ -195,7 +198,8 @@ public class EscAnalysisTest {
         return acc + ha;
     }
 
-    /** (c) synchronized holder: reaches the runtime locker, must NOT be NoEscape. */
+    /** (c) synchronized holder: confined monitor; NoEscape under lock-elision
+     *  Phase A but never scalar-replaced while the lock is still emitted. */
     static long synchronizedHolder(int N) {
         PrimHolder h = new PrimHolder();
         h.a = N + 1;

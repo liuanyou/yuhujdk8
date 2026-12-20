@@ -19,7 +19,10 @@
 #        - verdicts: localPrim -> NoEscape (primitives-only, confined; frame
 #                    decache spills are recoverable-local, not escapes),
 #                    escaping  -> GlobalEscape (putstatic sink),
-#                    synchronizedHolder -> NOT NoEscape (runtime locker call).
+#                    synchronizedHolder -> NoEscape but NOT scalar-replaced
+#                    (lock elision Phase A: the monitor channel is decoupled,
+#                    the confined lock no longer forces a demotion; the object
+#                    stays on the heap because the stub still locks it).
 #        - allocations still present: entry dumps keep the fast_object phi and
 #          RS4GC dumps keep gc.statepoint calls -- classification changed nothing.
 #   4. M3-pre CONTROL (+YuhuEscapeAnalysis -YuhuInlineInitializers):
@@ -341,12 +344,30 @@ else
     overall_rc=1
 fi
 
+# Lock elision Phase A: decoupling the monitor channel means a lock-only
+# confined object is now graded NoEscape (the monitorenter/monitorexit stub
+# observes the oop but cannot publish it), yet it must still NOT be scalar-
+# replaced -- the object stays on the heap because the lock is retained.
 if grep -E 'EscAnalysisTest::synchronizedHolder[^ ]* +alloc size=.*-> NoEscape' "$LOG3" >/dev/null; then
-    echo "FAIL: synchronizedHolder classified NoEscape (lock reached runtime!)"
+    echo "PASS: synchronizedHolder graded NoEscape (monitor lock decoupled, Phase A)"
+else
+    echo "FAIL: synchronizedHolder not classified NoEscape (lock channel not decoupled?)"
     grep 'EscAnalysisTest::synchronizedHolder' "$LOG3" | grep 'alloc size=' | head -3
     overall_rc=1
+fi
+
+if grep -E 'EscAnalysisTest::synchronizedHolder[^ ]* +alloc size=.*elision candidate' "$LOG3" >/dev/null; then
+    echo "PASS: synchronizedHolder trace marks the retained monitor lock"
 else
-    echo "PASS: synchronizedHolder not classified NoEscape"
+    echo "FAIL: synchronizedHolder trace does not name the retained lock"
+    grep 'EscAnalysisTest::synchronizedHolder' "$LOG3" | grep 'alloc size=' | head -3
+    overall_rc=1
+fi
+
+if grep -E 'EscAnalysisTest::synchronizedHolder[^ ]* +alloc size=.*scalar-replaced' "$LOG3" >/dev/null; then
+    echo "FAIL: synchronizedHolder scalar-replaced while the lock is still emitted"
+    grep 'EscAnalysisTest::synchronizedHolder' "$LOG3" | grep 'alloc size=' | head -3
+    overall_rc=1
 fi
 
 # M2 non-mutation: the allocation must still be materialized end-to-end.

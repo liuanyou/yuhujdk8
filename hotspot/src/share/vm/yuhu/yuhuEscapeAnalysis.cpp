@@ -371,6 +371,14 @@ struct SlotHandoff {
   bool ReloadCallArg = false;
   // Informational: at least one reload was followed (used by the trace output).
   bool FollowedReload = false;
+  // Lock elision Phase A: the object's only demotion is a confined monitor --
+  // its BasicObjectLock frame slot is reached solely by a tagged
+  // monitorenter/monitorexit stub call, never by a real publish or a foreign
+  // call.  The lock channel no longer forces ArgEscape, so the verdict is
+  // NoEscape, but the object is still NOT scalar-replaced: scalarReplace is
+  // gated off while this is set (erasing the lock is Phase B, folding it into
+  // the clone is Phase C).
+  bool LockedConfined = false;
   // The anchor plus every reload the walk joined, i.e. the whole alias class of the
   // object, handed out after the walk for step 0's region attribution
   // (analyzeBarrierRegions): a barrier of a store through a *reloaded* reference to
@@ -906,11 +914,14 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
             // are outside the IR -- the runtime stub dereferences lock->obj() and
             // the recorder describes this location as a monitor oop -- so it is
             // neither a forwardable handoff nor a home the recorder can rebuild:
-            // keep the recorded spill and let the runtime-call post-pass below grade
-            // the candidate (monitorenter receives the adjacent BasicObjectLock
-            // address, so the object lands on ArgEscape and step 6 never runs).  If
-            // the slot also carries an IR reload, forwarding would have to rewrite a
-            // location the runtime still needs filled, so refuse rather than guess.
+            // keep the recorded spill and let the runtime-call post-pass below
+            // grade the candidate.  Lock elision Phase A: the post-pass now
+            // recognizes the tagged monitorenter/monitorexit stub, so a lock-only
+            // channel records Handoff.LockedConfined and falls through to NoEscape
+            // (the object stays on the heap -- scalarReplace is gated off) rather
+            // than the ArgEscape it forced before.  If the slot also carries an IR
+            // reload, forwarding would have to rewrite a location the runtime still
+            // needs filled, so refuse rather than guess.
             auto Mit = Slots.find(std::make_pair(SlotBase, SlotOff));
             if (Mit != Slots.end() && !Mit->second.Loads.empty()) {
               Reason = "object held by a frame monitor slot";
@@ -1152,7 +1163,9 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
   // spilled anchor, the callee can read the object back out of the frame.
   // Report ArgEscape (not GlobalEscape): the runtime may observe the oop but
   // has no path to publish it further.  Only run when a spill actually
-  // happened, otherwise the rule cannot fire.
+  // happened, otherwise the rule cannot fire.  Lock elision Phase A: a tagged
+  // monitorenter/monitorexit stub is a confined monitor, not a publish, so it no
+  // longer demotes the candidate on its own -- see the branch below.
   if (!SpilledSlots.empty()) {
     for (const llvm::Instruction &I : instructions(*F)) {
       const auto *CB = dyn_cast<CallBase>(&I);
@@ -1180,15 +1193,26 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
           break;
         }
       }
-      if (Leak) {
-        Reason = "frame slot reached by a runtime call (lock or deopt path)";
-        return YuhuEscapeState::ArgEscape;
+      if (!Leak)
+        continue;
+      // Lock elision Phase A: a tagged monitorenter/monitorexit stub reaching the
+      // object through its BasicObjectLock slot is a confined monitor, not a
+      // publish -- record the fact and keep scanning.  Only a NON-lock runtime
+      // call reaching the frame slot demotes the candidate; a lock-only channel
+      // falls through to NoEscape below (scalarReplace stays gated off).
+      if (CB->getMetadata("yuhu.lock_enter") || CB->getMetadata("yuhu.lock_exit")) {
+        Out_Handoff.LockedConfined = true;
+        continue;
       }
+      Reason = "frame slot reached by a runtime call (deopt path)";
+      return YuhuEscapeState::ArgEscape;
     }
 
   }
 
-  Reason = "confined to the method";
+  Reason = Out_Handoff.LockedConfined
+               ? "confined to the method, monitor lock retained (elision candidate)"
+               : "confined to the method";
   return YuhuEscapeState::NoEscape;
 }
 
@@ -2048,6 +2072,11 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     }
     bool willReplace = YuhuScalarReplacement && St == YuhuEscapeState::NoEscape &&
                        (primitiveOnly || refFieldsOk) && !HasVolatileField &&
+                       // Lock elision Phase A: a confined monitor keeps the object
+                       // on the heap.  The stub still locks the BasicObjectLock
+                       // slot, so scalarizing to an alloca would lock stack memory;
+                       // the gate is lifted only once the lock is erased (Phase B/C).
+                       !Handoff.LockedConfined &&
                        isSROAPromotable(&I);
 
     if (YuhuTraceEscapeAnalysis) {

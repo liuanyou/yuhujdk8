@@ -3090,9 +3090,18 @@ void YuhuTopLevelBlock::acquire_lock(Value *lockee, int exception_action) {
   set_num_monitors(monitor + 1);
 
   // Always go through the runtime stub; no inline fast path here.
-  call_vm(
+  //
+  // Lock elision Phase A: tag the monitorenter stub so YuhuEscapeAnalysisPass
+  // can tell this frame-slot-reaching runtime call apart from a generic
+  // deopt/publish helper.  The pass grades the lock channel on its own (it
+  // observes the oop but cannot publish it), so a lock-only demotion no longer
+  // has to force ArgEscape.  Removing the call is Phase B, folding it into a
+  // scalar clone is Phase C -- neither happens yet.
+  llvm::CallInst* mon_enter = call_vm(
     builder()->monitorenter(), monitor_addr,
     exception_action | EAM_MONITOR_FUDGE);
+  mon_enter->setMetadata("yuhu.lock_enter",
+                         MDNode::get(builder()->getContext(), SmallVector<llvm::Metadata *, 0>()));
 }
 
 void YuhuTopLevelBlock::release_lock(int exception_action) {
@@ -3105,5 +3114,8 @@ void YuhuTopLevelBlock::release_lock(int exception_action) {
   // The object slot is now dead -- decrement before the call so the
   // exception action's monitor-fudge bookkeeping stays consistent.
   set_num_monitors(monitor);
-  call_vm(builder()->monitorexit(), monitor_addr, exception_action);
+  // Lock elision Phase A: mirror of the enter tag (see acquire_lock).
+  llvm::CallInst* mon_exit = call_vm(builder()->monitorexit(), monitor_addr, exception_action);
+  mon_exit->setMetadata("yuhu.lock_exit",
+                        MDNode::get(builder()->getContext(), SmallVector<llvm::Metadata *, 0>()));
 }
