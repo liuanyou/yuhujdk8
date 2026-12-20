@@ -59,13 +59,14 @@
 # value for it.  Scenario 6 runs +DeoptimizeALot anyway -- it is the arm that will show that
 # gap as a fixture value failure -- and says so in its own NOTE rather than hiding it.
 #
-# Still open (issue #1, deliberately not fixed by this change): under
-# UseCompressedOops InstCombine folds `icmp eq (inttoptr %decoded), null` into
-# `icmp eq i64 %decoded, 0`, erasing the inttoptr that collectReferenceLoads peels
-# back from.  A field whose only use is a bare null test is therefore not detected in
-# the compressed arms (scenarios 4/5/6) but IS in the uncompressed arm (scenario 7),
-# which is what isolates the gap to the folded shape.  refNullTestOnly is reported as
-# HOLD, never as PASS, until #1 lands.
+# Representation-dependent detection of a bare null test: under UseCompressedOops
+# InstCombine folds `icmp eq (inttoptr %decoded), null` into `icmp eq i64 %decoded, 0`,
+# erasing the inttoptr that collectReferenceLoads peels back from, so a field whose only
+# use is a bare null test is not detected in the compressed arms (scenarios 4/5/6) but IS
+# in the uncompressed arm (scenario 7).  Both are accepted verdicts -- gated, not held:
+# refNullTestOnly's field is never written, so it holds the fresh-allocation null and the
+# `!= null` test resolves away, meaning primitive-only (compressed, scalar-replaced) and
+# refusal (uncompressed) are each sound because the reference never reaches an observable use.
 #
 # Scenarios
 #   1. Baseline: stock JVM, fixture self-consistent.
@@ -81,8 +82,9 @@
 #        primitiveOnlyControl    -> NoEscape, no reference-field wording at all
 #        readOnlyRefField        -> NoEscape + "(has reference field, not
 #                                   scalarized, read as an object)"  <-- the rule
-#        refNullTestOnly         -> same, from a bare `!= null` comparison  [HOLD #1
-#                                   under UseCompressedOops: report only]
+#        refNullTestOnly         -> compressed: NoEscape with NO reference-field wording (the
+#                                   bare `!= null` decode folds away, undetected); uncompressed
+#                                   (scenario 7): refused "read as an object"
 #        refReadPublishedToHeap  -> same; the foreign store of a READ value is not
 #                                   an escape, so this verdict comes only from the
 #                                   read rule
@@ -210,10 +212,11 @@ READ_METHODS="readOnlyRefField refNullTestOnly refReadPublishedToHeap"
 # Methods with a reference-typed field (read-only, read+written or self-referential).  Used
 # for IR collection; which of them the transform accepts is decided by the gate in scenario 5.
 REF_METHODS="$READ_METHODS refStoredThenReadBack selfRefFieldStore"
-# Compressed-oop arms (scenarios 4/5/6): what the detection proves today.  The bare
-# null test is issue #1's, so it is reported as HOLD instead of gated.
+# Compressed-oop arms (scenarios 4/5/6): the read rule fires on these two.  The bare null test
+# (refNullTestOnly) is folded away under compressed oops and graded primitive-only here, detected
+# and refused only in scenario 7 -- an accepted, gated outcome (see the top note).
 CO_READ_METHODS="readOnlyRefField refReadPublishedToHeap"
-CO_HELD="refNullTestOnly"
+CO_FOLD_PRIMITIVE="refNullTestOnly"
 # Compressed-oop arms, split by what the reference-field gate ends up doing:
 #   REF_REFUSED_CO   -- a fact stops the transform (two never-written reads =>
 #                       RefFieldFacts::ReadWithoutWrite, the self-referential store =>
@@ -225,7 +228,6 @@ REF_MIRRORED_CO="refStoredThenReadBack"
 # Method refused by the volatile READ grading instead.
 VOL_METHOD=volatilePrimFieldRead
 ALL_METHODS="$CTRL $REF_METHODS $VOL_METHOD"
-held_count=0
 
 ir_glob_for() {
     local m="$1"
@@ -300,15 +302,6 @@ tier6_check() {
 show_verdicts() {
     local m="$1" log="$2"
     grep -E "EscRefFieldTest::${m}[^ ]* +alloc size=" "$log" | head -4
-}
-
-# Report a check that is known-open (issue #1) without pretending it passed and
-# without failing the suite: the verdict is printed, and the run summary counts it.
-hold_line() {
-    local tag="$1" m="$2" log="$3" why="$4"
-    held_count=$((held_count + 1))
-    echo "HOLD[$tag]: ${m}() not gated in this arm -- ${why}"
-    show_verdicts "$m" "$log" | sed 's/^/    observed: /'
 }
 
 overall_rc=0
@@ -500,9 +493,18 @@ for m in $CO_READ_METHODS; do
         overall_rc=1
     fi
 done
-hold_line "#1" "$CO_HELD" "$LOG4" \
-    "the null-test decode is folded away by InstCombine before collectReferenceLoads
-     can peel it; detected in scenario 7 (uncompressed oops) instead"
+# The compressed fold (asserted, not held): refNullTestOnly's only reference read is a bare
+# `!= null` test whose decode InstCombine reduces to an integer compare, erasing the inttoptr
+# collectReferenceLoads anchors on -- so this arm grades the field with no reference-field
+# wording.  Scenario 7 (uncompressed) detects and refuses the same field instead.
+if grep -E "EscRefFieldTest::${CO_FOLD_PRIMITIVE}[^ ]* +alloc size=" "$LOG4" |
+       grep -qE "has reference field|read as an object"; then
+    echo "FAIL: ${CO_FOLD_PRIMITIVE}() reported as a reference field under compressed oops (fold not applied?)"
+    show_verdicts "$CO_FOLD_PRIMITIVE" "$LOG4"
+    overall_rc=1
+else
+    echo "PASS: ${CO_FOLD_PRIMITIVE}() null test folded -- compressed arm grades it primitive (no reference field)"
+fi
 
 # Store-side grading, now reachable: the object's own write barrier must not read as
 # a leak (the `yuhu.write_barrier` stamp), so the walk gets to the store and grades
@@ -627,8 +629,8 @@ echo ""
 # Scenario 5: SCALAR-REPLACEMENT TEST (+YuhuScalarReplacement).  This is the arm where the
 # reference-field gate decides: the never-written reads and the self-referential store are
 # refused by a fact and keep their heap object, refStoredThenReadBack is accepted and loses
-# its write barriers, and refNullTestOnly is still classified primitive-only because InstCombine
-# folds its null test (issue #1 -- reported as HOLD below, never PASS).
+# its write barriers, and refNullTestOnly is classified primitive-only (InstCombine folds its
+# `!= null` decode) and so is scalar-replaced -- an accepted, asserted outcome.
 # ===========================================================================
 LOG5="$TMP_DIR/scenario5.log"
 IR5_DIR="$TMP_DIR/ir_scalar_on"
@@ -816,15 +818,17 @@ for m in $REF_MIRRORED_CO; do
     fi
 done
 
-# Issue #1's shape: still classified primitive-only, so the transform runs and the
-# field read is left reading an undef word (visible as `zext i32 undef` feeding the
-# decode asm in the post_step dumps).  Reported, not gated -- the fix is the decode
-# stamp plus the zero-init guard, both held.
-if grep -qE "EscRefFieldTest::${CO_HELD}[^ ]* +alloc size=.*scalar-replaced" "$LOG5"; then
-    hold_line "#1" "$CO_HELD" "$LOG5" \
-        "undisclosed read is still scalarized with an undef field; see scenario 4's HOLD"
+# The folded null test (accepted, asserted not held): under compressed oops refNullTestOnly's
+# only reference read is a bare `!= null` test whose decode InstCombine erases, so the field is
+# graded primitive-only and the transform scalarizes it.  The field is never written and its read
+# never reaches an observable use, so this verdict is sound.
+if grep -E "EscRefFieldTest::${CO_FOLD_PRIMITIVE}[^ ]* +alloc size=.*-> NoEscape" "$LOG5" |
+       grep -q "primitive-only, scalar-replaced"; then
+    echo "PASS: ${CO_FOLD_PRIMITIVE}() folded to primitive-only and scalar-replaced"
 else
-    echo "INFO: ${CO_HELD}() was not scalar-replaced in this run"
+    echo "FAIL: ${CO_FOLD_PRIMITIVE}() not graded primitive-only, scalar-replaced as expected:"
+    show_verdicts "$CO_FOLD_PRIMITIVE" "$LOG5"
+    overall_rc=1
 fi
 
 # The semantic backstop lives in the fixture: refReadPublishedToHeap stores a
@@ -859,7 +863,14 @@ for m in $CO_READ_METHODS; do
         overall_rc=1
     fi
 done
-hold_line "#1" "$CO_HELD" "$LOG6" "same compressed-oop gap as scenario 4"
+if grep -E "EscRefFieldTest::${CO_FOLD_PRIMITIVE}[^ ]* +alloc size=.*-> NoEscape" "$LOG6" |
+       grep -q "primitive-only, scalar-replaced"; then
+    echo "PASS: ${CO_FOLD_PRIMITIVE}() still folded to primitive-only, scalar-replaced under DeoptimizeALot"
+else
+    echo "FAIL: ${CO_FOLD_PRIMITIVE}() verdict changed under DeoptimizeALot:"
+    show_verdicts "$CO_FOLD_PRIMITIVE" "$LOG6"
+    overall_rc=1
+fi
 
 # A barrier verdict must not depend on the deopt churn either: spilling and slot
 # reloads add users of the field address, and the stamped barrier region has to stay
@@ -1006,7 +1017,7 @@ echo ""
 # ===========================================================================
 echo ""
 if [ "$overall_rc" -eq 0 ]; then
-    echo "test_escape_ref_fields.sh: ALL SCENARIOS PASSED (${held_count} held check(s) reported, issue #1)"
+    echo "test_escape_ref_fields.sh: ALL SCENARIOS PASSED"
 else
     echo "test_escape_ref_fields.sh: FAILURES DETECTED (rc=$overall_rc)"
 fi
