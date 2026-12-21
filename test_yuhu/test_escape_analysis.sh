@@ -99,6 +99,15 @@
 #        re-acquires the erased monitor via slow_enter instead of asserting
 #        is_locked().  Asserted via the "elided ... marked eliminated" trace,
 #        the unchanged NoEscape verdict, and a clean +DeoptimizeALot run.
+#  16. Lock elision Phase C.1 (+YuhuLockElision +YuhuScalarReplacement): for
+#        synchronizedHolder again, but now WITH scalar replacement on.  Because the
+#        confined region is provably safepoint-free (NumMarked == 0), the pass not
+#        only erases the lock stub calls but ALSO the BasicObjectLock slot store and
+#        scalarizes the primitive-only PrimHolder into a stack alloca -- the full
+#        lock-elision + scalarization win.  Asserted via the "... scalarized the
+#        object ... Phase C.1" trace and a clean +DeoptimizeALot run; the B.2 fixture
+#        (synchronizedWithCall) must NOT take this path (its region holds a poll, so
+#        the object stays heap-allocated).
 #
 # All Yuhu scenarios run with -XX:+YuhuLLVMInlining so the classifier is
 # exercised on the post-AlwaysInliner IR shape (Path B callees merged into
@@ -239,7 +248,7 @@ overall_rc=0
 # Scenario 1: stock JVM baseline — fixture oracle self-consistent.
 # ===========================================================================
 LOG1="$TMP_DIR/scenario1.log"
-echo "=== [1/15] Baseline (stock JVM, no Yuhu flags) ==="
+echo "=== [1/16] Baseline (stock JVM, no Yuhu flags) ==="
 ir_clean
 "$JAVA" -cp . com.example.EscAnalysisTest > "$LOG1" 2>&1
 rc=$?
@@ -275,7 +284,7 @@ echo ""
 # ===========================================================================
 LOG2="$TMP_DIR/scenario2.log"
 IR2_DIR="$TMP_DIR/ir_off"
-echo "=== [2/15] CONTROL: -YuhuEscapeAnalysis ==="
+echo "=== [2/16] CONTROL: -YuhuEscapeAnalysis ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:-YuhuEscapeAnalysis \
     -cp . com.example.EscAnalysisTest > "$LOG2" 2>&1
@@ -316,7 +325,7 @@ echo ""
 # ===========================================================================
 LOG3="$TMP_DIR/scenario3.log"
 IR3_DIR="$TMP_DIR/ir_on"
-echo "=== [3/15] TEST: +YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis ==="
+echo "=== [3/16] TEST: +YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
     -cp . com.example.EscAnalysisTest > "$LOG3" 2>&1
@@ -404,7 +413,7 @@ echo ""
 # Classification is semantically transparent; oracle must still hold.
 # ===========================================================================
 LOG4="$TMP_DIR/scenario4.log"
-echo "=== [4/15] STRESS: +YuhuEscapeAnalysis +DeoptimizeALot ==="
+echo "=== [4/16] STRESS: +YuhuEscapeAnalysis +DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:+YuhuEscapeAnalysis -XX:+DeoptimizeALot \
     -cp . com.example.EscAnalysisTest > "$LOG4" 2>&1
@@ -419,7 +428,7 @@ echo ""
 # ===========================================================================
 LOG5="$TMP_DIR/scenario5.log"
 IR5_DIR="$TMP_DIR/ir_inline_on"
-echo "=== [5/15] M3-pre TEST: +YuhuInlineInitializers ==="
+echo "=== [5/16] M3-pre TEST: +YuhuInlineInitializers ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -491,7 +500,7 @@ echo ""
 # Inlined <init> must not corrupt the deopt bundles or inline-tree replay.
 # ===========================================================================
 LOG6="$TMP_DIR/scenario6.log"
-echo "=== [6/15] M3-pre STRESS: +YuhuInlineInitializers +DeoptimizeALot ==="
+echo "=== [6/16] M3-pre STRESS: +YuhuInlineInitializers +DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuInlineInitializers -XX:+DeoptimizeALot \
@@ -510,7 +519,7 @@ echo ""
 # ===========================================================================
 LOG7="$TMP_DIR/scenario7.log"
 IR7_DIR="$TMP_DIR/ir_broad_on"
-echo "=== [7/15] M3-pre+ BROAD-GATE TEST ==="
+echo "=== [7/16] M3-pre+ BROAD-GATE TEST ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -603,7 +612,7 @@ echo ""
 # ===========================================================================
 LOG8="$TMP_DIR/scenario8.log"
 IR8_DIR="$TMP_DIR/ir_broad_off"
-echo "=== [8/15] M3-pre+ BROAD-GATE FLAG-OFF CONTROL ==="
+echo "=== [8/16] M3-pre+ BROAD-GATE FLAG-OFF CONTROL ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -694,7 +703,7 @@ echo ""
 # ===========================================================================
 LOG9="$TMP_DIR/scenario9.log"
 IR9_DIR="$TMP_DIR/ir_scalar_on"
-echo "=== [9/15] M3 SCALAR REPLACEMENT TEST ==="
+echo "=== [9/16] M3 SCALAR REPLACEMENT TEST ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -815,7 +824,7 @@ echo ""
 # assert `scalar-replaced` plus a non-null ObjectValue pool dump.
 # ===========================================================================
 LOG10="$TMP_DIR/scenario10.log"
-echo "=== [10/15] M4.1 SCALAR REPLACEMENT + DeoptimizeALot ==="
+echo "=== [10/16] M4.1 SCALAR REPLACEMENT + DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -869,7 +878,7 @@ echo ""
 # engineered so Path B fires under the shipped defaults.
 # ===========================================================================
 LOG11="$TMP_DIR/scenario11.log"
-echo "=== [11/15] M4.2 expression-stack / inlinee-receiver + DeoptimizeALot ==="
+echo "=== [11/16] M4.2 expression-stack / inlinee-receiver + DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -931,7 +940,7 @@ echo ""
 # ===========================================================================
 LOG12="$TMP_DIR/scenario12.log"
 SM12="$TMP_DIR/scenario12.stackmap.txt"
-echo "=== [12/15] M4.3 multi-object + multi-scope homes + DeoptimizeALot ==="
+echo "=== [12/16] M4.3 multi-object + multi-scope homes + DeoptimizeALot ==="
 ir_clean
 rm -f "$SM12"
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
@@ -994,7 +1003,7 @@ echo ""
 # (site, object), so the table matches what each record carries.  Un-gated.
 # ===========================================================================
 LOG13="$TMP_DIR/scenario13.log"
-echo "=== [13/15] M4.3 expression-stack anchor across a real call + DeoptimizeALot ==="
+echo "=== [13/16] M4.3 expression-stack anchor across a real call + DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -1030,7 +1039,7 @@ echo ""
 # method.
 # ===========================================================================
 LOG14="$TMP_DIR/scenario14.log"
-echo "=== [14/15] LOCK ELISION B.1: +YuhuLockElision +DeoptimizeALot ==="
+echo "=== [14/16] LOCK ELISION B.1: +YuhuLockElision +DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -1102,7 +1111,7 @@ echo ""
 # elision shows up as the relock assert / NPE / SIGSEGV markers below.
 # ===========================================================================
 LOG15="$TMP_DIR/scenario15.log"
-echo "=== [15/15] LOCK ELISION B.2: +YuhuLockElision + in-region call + DeoptimizeALot ==="
+echo "=== [15/16] LOCK ELISION B.2: +YuhuLockElision + in-region call + DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -1159,7 +1168,76 @@ fi
 echo ""
 
 # ===========================================================================
-# M4.3 classifier-guard tripwire (no extra JVM run -- reuses LOG1..LOG15).
+# 16. LOCK ELISION Phase C.1: scalarize a safepoint-free confined monitor object.
+#
+# B.1/B.2 only erase the lock stub calls and leave the object on the heap.  C.1
+# goes further, but ONLY when scalar replacement is also on AND the region turns
+# out provably safepoint-free (NumMarked == 0, so no deopt bundle still claims the
+# monitor): the pass additionally erases the BasicObjectLock !yuhu.monitor.slot
+# store and folds the primitive-only allocation into a stack alloca.  Erasing the
+# slot store BEFORE scalarReplace is required -- the step-6 tripwire whitelist
+# (yuhu.slot.oop / return.slot / inlinee.arg.slot) deliberately excludes
+# monitor.slot, so a leftover slot store would turn into a store-of-alloca assert.
+#
+# synchronizedHolder is the C.1 fixture (PrimHolder = int a; long b, region is a
+# call/poll-free h.a *= 3).  Under +YuhuScalarReplacement +YuhuLockElision it must
+# print the "... scalarized the object ... Phase C.1" decision.  synchronizedWithCall
+# (the B.2 fixture) shares the same PrimHolder but its region keeps a loop poll, so
+# NumMarked > 0 and it MUST stay on the heap -- asserting it does NOT print the C.1
+# line proves the NumMarked == 0 gate, not just that scalarization can fire.
+#
+# +DeoptimizeALot is the safety net: a wrong C.1 erase would leave a bundle
+# referencing a now-nonexistent heap lockee, tripping relock/deserialize at deopt.
+# ===========================================================================
+LOG16="$TMP_DIR/scenario16.log"
+echo "=== [16/16] LOCK ELISION C.1: +YuhuLockElision +YuhuScalarReplacement +DeoptimizeALot ==="
+ir_clean
+"$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
+    -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
+    -XX:+YuhuScalarReplacement \
+    -XX:+YuhuLockElision -XX:+YuhuTraceLockElision \
+    -XX:+DeoptimizeALot \
+    -XX:CompileCommand=exclude,com/example/EscAnalysisTest,b2Identity \
+    -cp . com.example.EscAnalysisTest > "$LOG16" 2>&1
+rc=$?
+tier6_check "synchronizedHolder" "$LOG16" "lock-elision-c1"
+pass_fail "lock elision C.1 scalarization + DeoptimizeALot" "$LOG16" $rc || overall_rc=1
+
+# The C.1 decision: synchronizedHolder's confined lock is elided AND the object is
+# scalarized (safepoint-free region).
+if grep -E 'YuhuLockElision: [^ ]*synchronizedHolder[^ ]*  elided a confined monitor lock and scalarized the object \(safepoint-free region: Phase C\.1\)' "$LOG16" >/dev/null; then
+    echo "PASS: synchronizedHolder lock elided and object scalarized (Phase C.1)"
+    grep -E 'YuhuLockElision: [^ ]*synchronizedHolder[^ ]*  elided' "$LOG16" | head -1
+else
+    echo "FAIL: synchronizedHolder not scalarized via Phase C.1"
+    grep 'YuhuLockElision:' "$LOG16" | grep synchronizedHolder | head -3
+    overall_rc=1
+fi
+
+# The NumMarked == 0 gate: the B.2 fixture shares the primitive holder but its region
+# holds a safepoint, so it must be elided-with-marking and stay on the heap -- it must
+# NOT report the C.1 scalarization line.
+if grep -E 'YuhuLockElision: [^ ]*synchronizedWithCall[^ ]*  elided a confined monitor lock and scalarized' "$LOG16" >/dev/null; then
+    echo "FAIL: synchronizedWithCall wrongly scalarized (C.1 fired on a safepoint-bearing region)"
+    grep -E 'YuhuLockElision: [^ ]*synchronizedWithCall' "$LOG16" | head -3
+    overall_rc=1
+else
+    echo "PASS: synchronizedWithCall stayed heap-allocated (C.1 correctly gated on safepoint-free region)"
+fi
+
+# Program oracle must still hold: scalarizing the lockee must not change observable
+# results, and no deopt/relock error may appear under DeoptimizeALot.
+if grep -qE 'assert|NullPointerException|SIGSEGV|Internal Error|Fatal|recovered error' "$LOG16"; then
+    echo "FAIL: scenario 16 shows a deopt/relock error marker"
+    grep -E 'assert|NullPointerException|SIGSEGV|Internal Error|Fatal|recovered error' "$LOG16" | head -6
+    overall_rc=1
+else
+    echo "PASS: no deopt/relock errors for C.1 scalarization under DeoptimizeALot"
+fi
+echo ""
+
+# ===========================================================================
+# M4.3 classifier-guard tripwire (no extra JVM run -- reuses LOG1..LOG16).
 #
 # The M4.3 guard inside classifyAllocation() downgrades a would-be NoEscape
 # allocation to ArgEscape when the anchor reached a frame slot but step 8 has
@@ -1198,7 +1276,7 @@ echo ""
 # ===========================================================================
 echo ""
 if [ "$overall_rc" -eq 0 ]; then
-    echo "test_escape_analysis.sh: ALL 15 SCENARIOS PASSED"
+    echo "test_escape_analysis.sh: ALL 16 SCENARIOS PASSED"
 else
     echo "test_escape_analysis.sh: FAILURES DETECTED (rc=$overall_rc)"
 fi

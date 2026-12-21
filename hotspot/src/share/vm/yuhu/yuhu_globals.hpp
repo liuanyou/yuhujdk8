@@ -162,9 +162,9 @@
           "self-referential store, a reference field that is read but never "     \
           "written, an access whose offset is not a constant and a barrier region "  \
           "the pass cannot prove it owns each keep the object heap-allocated.  "    \
-          "Reference-field mirrors are not yet enumerated into the deopt operand "   \
-          "bundle nor claimed as Location::narrowoop homes, so a deoptimization out "  \
-          "of such a frame restores an undefined value for them.  "                  \
+          "Reference-field mirrors are enumerated into the deopt operand bundle and "   \
+          "reconstructed at deopt from their Location::narrowoop (compressed) or "  \
+          "Location::oop (uncompressed) field home.  "                  \
           "Requires YuhuEscapeAnalysis; no effect without it.  Off by default.")     \
                                                                                      \
   develop(bool, YuhuTraceScalarReplacement, false,                                   \
@@ -174,19 +174,24 @@
   product(bool, YuhuLockElision, false,                                       \
           "When YuhuEscapeAnalysis is also on, erase the monitorenter/monitorexit "  \
           "runtime stub calls for a NoEscape allocation whose ONLY demotion was a "   \
-          "confined monitor, so a lock on a thread-local object costs nothing.  The "  \
-          "object stays heap-allocated (this is independent of YuhuScalarReplacement)" \
-          ", and only the locking side effects are removed.  Elision applies to any "   \
+          "confined monitor, so a lock on a thread-local object costs nothing.  On "  \
+          "its own this leaves the object heap-allocated (independent of "            \
+          "YuhuScalarReplacement) and only the locking side effects are removed.  "   \
+          "Elision applies to any "   \
           "confined synchronized region; a region that keeps the monitor across a "     \
           "deopt-capable safepoint (call or poll) has that safepoint's MonitorValue "   \
           "emitted with eliminated=true, so relock_objects re-acquires the erased "     \
-          "lock before the interpreter resumes.  Off by default: requires "             \
+          "lock before the interpreter resumes.  With YuhuScalarReplacement also on, a "  \
+          "otherwise-scalarizable confined object whose region is provably safepoint-free is "  \
+          "further scalarized: its BasicObjectLock slot store is erased and the heap "  \
+          "allocation folded into a stack alloca (Phase C.1).  Off by default: requires "  \
           "YuhuEscapeAnalysis.")                                                        \
                                                                               \
   develop(bool, YuhuTraceLockElision, false,                                  \
           "Print per-method lock-elision decisions of YuhuLockElision: whether a "  \
-          "confined monitor's stub calls were erased and, for Phase B.2 regions, "  \
-          "how many in-region safepoints were marked eliminated.")              \
+          "confined monitor's stub calls were erased, whether the object was also "  \
+          "scalarized (Phase C.1), and, for Phase B.2 regions, how many in-region "  \
+          "safepoints were marked eliminated.")              \
                                                                               \
   product(ccstr, YuhuOptimizationLevel, "Default",                           \
           "The optimization level passed to LLVM, possible values: None, Less, Default and Agressive") \

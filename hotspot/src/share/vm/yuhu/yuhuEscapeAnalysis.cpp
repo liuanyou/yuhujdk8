@@ -2143,6 +2143,27 @@ static bool elideLocksForAnchor(llvm::Instruction *Anchor, Function &F,
   return true;
 }
 
+// Lock elision Phase C.1: erase every BasicObjectLock slot store
+// (YuhuTopLevelBlock::acquire_lock's !yuhu.monitor.slot).  It runs only after
+// elideLocksForAnchor has erased the monitorenter/monitorexit stub calls for a
+// provably safepoint-free region, so no deopt bundle still references the lockee frame
+// location (the EAM_MONITOR_FUDGE enter/exit bundles already report 0 held monitors).
+// With the stub calls gone nothing reads the slot, its pointer operands become dead and
+// ADCE collects them, and the object becomes a plain NoEscape candidate that
+// scalarReplace can turn into an alloca -- the full lock-elision + scalarization win.
+// The guard in elideLocksForAnchor (every monitor slot stores the anchor) means a single
+// locked object per function, so erasing all !yuhu.monitor.slot stores is exactly this
+// candidate's.
+static void eraseMonitorSlotStores(Function &F) {
+  SmallVector<llvm::StoreInst *, 4> Stores;
+  for (llvm::Instruction &I : instructions(F))
+    if (auto *SI = dyn_cast<llvm::StoreInst>(&I))
+      if (SI->getMetadata("yuhu.monitor.slot"))
+        Stores.push_back(SI);
+  for (llvm::StoreInst *SI : Stores)
+    SI->eraseFromParent();
+}
+
 } // end anonymous namespace
 
 namespace llvm {
@@ -2155,13 +2176,21 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   unsigned Total = 0, NoEsc = 0, ArgEsc = 0, GlobEsc = 0;
 
   // Collect NoEscape+primitive allocations for the M3 transform.
-  struct Candidate { Instruction *Anchor; uint64_t Size; SmallVector<const StoreInst*, 32> SlotOops; bool OopSlotHasDifferentAllocas; SlotHandoff Handoff; BarrierPlan Plan; bool SharedBarrierRegion; };
+  // DeferToElision: a confined-monitor object that is otherwise scalarizable (Phase
+  // C.1).  It is reserved in ScalarCandidates but MUST NOT be scalar-replaced until the
+  // elision pass below confirms its synchronized region is safepoint-free (it then
+  // clears the flag and erases the BasicObjectLock store); otherwise it stays a heap
+  // object (Phase B.1/B.2).  The final transform loop skips candidates still deferred.
+  struct Candidate { Instruction *Anchor; uint64_t Size; SmallVector<const StoreInst*, 32> SlotOops; bool OopSlotHasDifferentAllocas; SlotHandoff Handoff; BarrierPlan Plan; bool SharedBarrierRegion; bool DeferToElision; };
   SmallVector<Candidate, 4> ScalarCandidates;
 
-  // Lock elision Phase B.1: anchors of NoEscape objects whose only demotion was a
-  // confined monitor.  They are never in ScalarCandidates (scalarReplace is gated off
-  // while Handoff.LockedConfined), so this list is disjoint from the scalarization one.
-  SmallVector<Instruction *, 4> LockCandidates;
+  // Lock elision Phase B/C: anchors of NoEscape objects whose only demotion was a
+  // confined monitor, paired with the reserved ScalarCandidates index (-1 when the
+  // object is not otherwise scalarizable).  elideLocksForAnchor erases the stub calls
+  // for every entry; entries with a reserved index are ALSO scalarized when the region
+  // turns out safepoint-free (Phase C.1).
+  struct LockCand { Instruction *Anchor; int ScalarIdx; };
+  SmallVector<LockCand, 4> LockCandidates;
 
   // Map of every frame-slot load/store in this (post-inlining) function, so the
   // walk can cross a spill -> reload hop instead of having to guess whether
@@ -2252,14 +2281,27 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
       else
         refFieldsOk = true;
     }
-    bool willReplace = YuhuScalarReplacement && St == YuhuEscapeState::NoEscape &&
-                       (primitiveOnly || refFieldsOk) && !HasVolatileField &&
-                       // Lock elision Phase A: a confined monitor keeps the object
-                       // on the heap.  The stub still locks the BasicObjectLock
-                       // slot, so scalarizing to an alloca would lock stack memory;
-                       // the gate is lifted only once the lock is erased (Phase B/C).
-                       !Handoff.LockedConfined &&
-                       isSROAPromotable(&I);
+    // Everything scalarization needs EXCEPT the confined-monitor veto.  (Note the
+    // lock-stub call takes monitor_addr, not the anchor, so isSROAPromotable never sees a
+    // CallBase user; the !yuhu.monitor.slot store is a StoreInst user it already accepts.)
+    const bool ScalarBase = YuhuScalarReplacement && St == YuhuEscapeState::NoEscape &&
+                            (primitiveOnly || refFieldsOk) && !HasVolatileField &&
+                            isSROAPromotable(&I);
+    // Lock elision Phase A/B: while the lock stub is still emitted, a confined monitor
+    // keeps the object on the heap -- the BasicObjectLock slot holds a real oop the
+    // runtime reads back, so scalarizing to an alloca would lock stack memory.
+    bool willReplace = ScalarBase && !Handoff.LockedConfined;
+    // Phase C.1 lifts that veto for a confined object that is OTHERWISE scalarizable
+    // under +YuhuLockElision -- the same field-support level as the plain path
+    // (primitive-only OR reference fields, now that reference-field mirrors are
+    // reconstructed at deopt through Location::narrowoop / Location::oop).  The elision
+    // pass below erases the stub calls and, ONLY when the region is provably safepoint-free
+    // (no bundle claims the monitor), also erases the slot store and scalarizes.  A region
+    // that keeps the monitor across a safepoint (Phase B.2) keeps the object on the heap.
+    // Reserved now, confirmed or dropped by the elision pass via Candidate::DeferToElision.
+    // willReplace and C1Candidate are mutually exclusive (they test !LockedConfined vs
+    // LockedConfined), so an anchor produces at most one ScalarCandidates entry.
+    const bool C1Candidate = ScalarBase && Handoff.LockedConfined && YuhuLockElision;
 
     if (YuhuTraceEscapeAnalysis) {
       errs() << "YuhuEscapeAnalysis: " << F.getName() << "  alloc size=" << Size
@@ -2293,13 +2335,23 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
       errs() << "\n";
     }
 
-    if (willReplace)
-      ScalarCandidates.push_back({&I, Size, SlotOops, false, Handoff, Plan, false});
-    // Lock elision Phase B.1: queue the anchor for the region guard below.  The push
-    // only records Phase A's verdict; elideLocksForAnchor re-verifies that the whole
-    // synchronized region is safepoint-free before erasing anything.
-    if (YuhuLockElision && St == YuhuEscapeState::NoEscape && Handoff.LockedConfined)
-      LockCandidates.push_back(&I);
+    // ONE entry per anchor, decided by a single disjoint predicate pair:
+    //   willReplace (unlocked)   -> committed immediately (DeferToElision=false);
+    //   C1Candidate (locked)     -> committed DEFERRED (DeferToElision=true), rewritten only
+    //                                once the elision pass below proves the region
+    //                                safepoint-free; otherwise it drops back to heap.
+    // Because the two are mutually exclusive on Handoff.LockedConfined, an anchor is never
+    // pushed to ScalarCandidates twice, so it can never be scalarized twice below.
+    const bool Defer = C1Candidate;
+    if (willReplace || Defer)
+      ScalarCandidates.push_back({&I, Size, SlotOops, false, Handoff, Plan, false, /*DeferToElision=*/Defer});
+    // Lock elision Phase B/C: queue every confined-monitor NoEscape anchor for stub-call
+    // erasure regardless.  Those with a reserved deferred slot (Defer) are ALSO scalarized
+    // when the region turns out safepoint-free; the rest stay heap-allocated (B.1/B.2).
+    if (YuhuLockElision && St == YuhuEscapeState::NoEscape && Handoff.LockedConfined) {
+      const int SIdx = Defer ? (int)ScalarCandidates.size() - 1 : -1;
+      LockCandidates.push_back({&I, SIdx});
+    }
   }
 
   // M4 step 0 guard: no two candidates may claim the same barrier region.  They cannot,
@@ -2342,21 +2394,37 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
            << NumOfOopSlotHasDifferentAllocas << "), " << ArgEsc << " ArgEscape, " << GlobEsc << " GlobalEscape\n";
   }
 
-  // Lock elision Phase B.1/B.2: for each confined-monitor candidate, drop the
+  // Lock elision Phase B/C: for each confined-monitor candidate, drop the
   // monitorenter/monitorexit runtime stub calls.  B.1 applied only when the region
   // held no other safepoint; B.2 extends it to regions that deopt with the monitor
   // logically held by marking those safepoints' bundles eliminated, so relock_objects
-  // re-acquires the erased lock.  The object stays heap-allocated in both cases.
-  // Runs before the early return because these objects are deliberately absent from
-  // ScalarCandidates, yet erasing their calls still invalidates the analysis results.
+  // re-acquires the erased lock.  B leaves the object heap-allocated.  C.1 goes further:
+  // when a B-elided region turns out safepoint-free (NumMarked == 0) AND the object was
+  // reserved as a deferred scalar candidate, erase the BasicObjectLock slot store too and
+  // un-defer it so the transform below scalarizes it -- no surviving bundle references
+  // the lockee, so the erase + scalarization is deopt-safe.  A region that needed B.2
+  // marking (NumMarked > 0) keeps the object on the heap (its bundle still claims the
+  // monitor), which is exactly why the confirmation is gated on NumMarked == 0.
+  // Runs before the early return because erasing calls/invalidating IR must mark the
+  // analysis results unpreserved even for objects that never reach the transform.
   bool LockElided = false;
-  for (Instruction *A : LockCandidates) {
+  for (LockCand &LC : LockCandidates) {
     unsigned NumMarked = 0;
-    const bool Elided = elideLocksForAnchor(A, F, F.getDataLayout(), &NumMarked);
+    const bool Elided = elideLocksForAnchor(LC.Anchor, F, F.getDataLayout(), &NumMarked);
+    bool ConfirmedScalar = false;
+    if (Elided && LC.ScalarIdx >= 0 && NumMarked == 0 &&
+        !ScalarCandidates[LC.ScalarIdx].OopSlotHasDifferentAllocas &&
+        !ScalarCandidates[LC.ScalarIdx].SharedBarrierRegion) {
+      eraseMonitorSlotStores(F);
+      ScalarCandidates[LC.ScalarIdx].DeferToElision = false;
+      ConfirmedScalar = true;
+    }
     if (YuhuTraceLockElision) {
       errs() << "YuhuLockElision: " << F.getName() << "  ";
       if (!Elided)
         errs() << "retained the lock (attribution ambiguous: a second monitor or unbalanced scope)";
+      else if (ConfirmedScalar)
+        errs() << "elided a confined monitor lock and scalarized the object (safepoint-free region: Phase C.1)";
       else if (NumMarked == 0)
         errs() << "elided a confined monitor lock (safepoint-free region)";
       else
@@ -2368,8 +2436,16 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
       LockElided = true;
   }
 
-  if ((ScalarCandidates.empty() || NumOfOopSlotHasDifferentAllocas == ScalarCandidates.size()) &&
-      !LockElided)
+  // Only run the transform when at least one candidate will actually be scalar-replaced
+  // (not refused for slot sharing, not refused for a shared barrier region, not still
+  // deferred to an elision that did not confirm), or when some lock was elided above.
+  bool AnyScalarWillRun = false;
+  for (const Candidate &C : ScalarCandidates)
+    if (!C.OopSlotHasDifferentAllocas && !C.SharedBarrierRegion && !C.DeferToElision) {
+      AnyScalarWillRun = true;
+      break;
+    }
+  if (!AnyScalarWillRun && !LockElided)
     return PreservedAnalyses::all();
 
   // M3 scalar-replacement transform: rewrite each candidate from a heap
@@ -2379,7 +2455,8 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   // scalarizable allocations (otherwise every dump overwrites the last).
   for (unsigned Idx = 0; Idx < ScalarCandidates.size(); ++Idx)
       if (!ScalarCandidates[Idx].OopSlotHasDifferentAllocas &&
-          !ScalarCandidates[Idx].SharedBarrierRegion)
+          !ScalarCandidates[Idx].SharedBarrierRegion &&
+          !ScalarCandidates[Idx].DeferToElision)
           scalarReplace(ScalarCandidates[Idx].Anchor, ScalarCandidates[Idx].Size, F, Idx,
                         ScalarCandidates[Idx].Handoff, ScalarCandidates[Idx].Plan);
 
