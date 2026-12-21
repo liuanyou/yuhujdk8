@@ -91,6 +91,14 @@
 #        lock" decision) and by running under +DeoptimizeALot, so a wrong
 #        elision would trip relock_objects' is_locked() assert.  Control
 #        (-YuhuLockElision) prints no elision decisions at all.
+#  15. Lock elision Phase B.2 (+YuhuLockElision): for synchronizedWithCall -- the
+#        same confined monitor but whose region holds a real non-inlined call
+#        (the CompileCommand-excluded b2Identity) -- the pass now erases the
+#        lock ANYWAY and marks that safepoint's DeoptBundle eliminated, so the
+#        recorder emits MonitorValue(eliminated=true) and relock_objects
+#        re-acquires the erased monitor via slow_enter instead of asserting
+#        is_locked().  Asserted via the "elided ... marked eliminated" trace,
+#        the unchanged NoEscape verdict, and a clean +DeoptimizeALot run.
 #
 # All Yuhu scenarios run with -XX:+YuhuLLVMInlining so the classifier is
 # exercised on the post-AlwaysInliner IR shape (Path B callees merged into
@@ -231,7 +239,7 @@ overall_rc=0
 # Scenario 1: stock JVM baseline — fixture oracle self-consistent.
 # ===========================================================================
 LOG1="$TMP_DIR/scenario1.log"
-echo "=== [1/14] Baseline (stock JVM, no Yuhu flags) ==="
+echo "=== [1/15] Baseline (stock JVM, no Yuhu flags) ==="
 ir_clean
 "$JAVA" -cp . com.example.EscAnalysisTest > "$LOG1" 2>&1
 rc=$?
@@ -267,7 +275,7 @@ echo ""
 # ===========================================================================
 LOG2="$TMP_DIR/scenario2.log"
 IR2_DIR="$TMP_DIR/ir_off"
-echo "=== [2/14] CONTROL: -YuhuEscapeAnalysis ==="
+echo "=== [2/15] CONTROL: -YuhuEscapeAnalysis ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:-YuhuEscapeAnalysis \
     -cp . com.example.EscAnalysisTest > "$LOG2" 2>&1
@@ -308,7 +316,7 @@ echo ""
 # ===========================================================================
 LOG3="$TMP_DIR/scenario3.log"
 IR3_DIR="$TMP_DIR/ir_on"
-echo "=== [3/14] TEST: +YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis ==="
+echo "=== [3/15] TEST: +YuhuEscapeAnalysis +YuhuTraceEscapeAnalysis ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
     -cp . com.example.EscAnalysisTest > "$LOG3" 2>&1
@@ -396,7 +404,7 @@ echo ""
 # Classification is semantically transparent; oracle must still hold.
 # ===========================================================================
 LOG4="$TMP_DIR/scenario4.log"
-echo "=== [4/14] STRESS: +YuhuEscapeAnalysis +DeoptimizeALot ==="
+echo "=== [4/15] STRESS: +YuhuEscapeAnalysis +DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" -XX:+YuhuEscapeAnalysis -XX:+DeoptimizeALot \
     -cp . com.example.EscAnalysisTest > "$LOG4" 2>&1
@@ -411,7 +419,7 @@ echo ""
 # ===========================================================================
 LOG5="$TMP_DIR/scenario5.log"
 IR5_DIR="$TMP_DIR/ir_inline_on"
-echo "=== [5/14] M3-pre TEST: +YuhuInlineInitializers ==="
+echo "=== [5/15] M3-pre TEST: +YuhuInlineInitializers ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -483,7 +491,7 @@ echo ""
 # Inlined <init> must not corrupt the deopt bundles or inline-tree replay.
 # ===========================================================================
 LOG6="$TMP_DIR/scenario6.log"
-echo "=== [6/14] M3-pre STRESS: +YuhuInlineInitializers +DeoptimizeALot ==="
+echo "=== [6/15] M3-pre STRESS: +YuhuInlineInitializers +DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuInlineInitializers -XX:+DeoptimizeALot \
@@ -502,7 +510,7 @@ echo ""
 # ===========================================================================
 LOG7="$TMP_DIR/scenario7.log"
 IR7_DIR="$TMP_DIR/ir_broad_on"
-echo "=== [7/14] M3-pre+ BROAD-GATE TEST ==="
+echo "=== [7/15] M3-pre+ BROAD-GATE TEST ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -595,7 +603,7 @@ echo ""
 # ===========================================================================
 LOG8="$TMP_DIR/scenario8.log"
 IR8_DIR="$TMP_DIR/ir_broad_off"
-echo "=== [8/14] M3-pre+ BROAD-GATE FLAG-OFF CONTROL ==="
+echo "=== [8/15] M3-pre+ BROAD-GATE FLAG-OFF CONTROL ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -686,7 +694,7 @@ echo ""
 # ===========================================================================
 LOG9="$TMP_DIR/scenario9.log"
 IR9_DIR="$TMP_DIR/ir_scalar_on"
-echo "=== [9/14] M3 SCALAR REPLACEMENT TEST ==="
+echo "=== [9/15] M3 SCALAR REPLACEMENT TEST ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -807,7 +815,7 @@ echo ""
 # assert `scalar-replaced` plus a non-null ObjectValue pool dump.
 # ===========================================================================
 LOG10="$TMP_DIR/scenario10.log"
-echo "=== [10/14] M4.1 SCALAR REPLACEMENT + DeoptimizeALot ==="
+echo "=== [10/15] M4.1 SCALAR REPLACEMENT + DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -861,7 +869,7 @@ echo ""
 # engineered so Path B fires under the shipped defaults.
 # ===========================================================================
 LOG11="$TMP_DIR/scenario11.log"
-echo "=== [11/14] M4.2 expression-stack / inlinee-receiver + DeoptimizeALot ==="
+echo "=== [11/15] M4.2 expression-stack / inlinee-receiver + DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -923,7 +931,7 @@ echo ""
 # ===========================================================================
 LOG12="$TMP_DIR/scenario12.log"
 SM12="$TMP_DIR/scenario12.stackmap.txt"
-echo "=== [12/14] M4.3 multi-object + multi-scope homes + DeoptimizeALot ==="
+echo "=== [12/15] M4.3 multi-object + multi-scope homes + DeoptimizeALot ==="
 ir_clean
 rm -f "$SM12"
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
@@ -986,7 +994,7 @@ echo ""
 # (site, object), so the table matches what each record carries.  Un-gated.
 # ===========================================================================
 LOG13="$TMP_DIR/scenario13.log"
-echo "=== [13/14] M4.3 expression-stack anchor across a real call + DeoptimizeALot ==="
+echo "=== [13/15] M4.3 expression-stack anchor across a real call + DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -1022,7 +1030,7 @@ echo ""
 # method.
 # ===========================================================================
 LOG14="$TMP_DIR/scenario14.log"
-echo "=== [14/14] LOCK ELISION B.1: +YuhuLockElision +DeoptimizeALot ==="
+echo "=== [14/15] LOCK ELISION B.1: +YuhuLockElision +DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -1076,7 +1084,82 @@ fi
 echo ""
 
 # ===========================================================================
-# M4.3 classifier-guard tripwire (no extra JVM run -- reuses LOG1..LOG14).
+# Scenario 15: Lock elision Phase B.2.
+#
+# B.1 refused to elide when the synchronized region held a deopt-capable
+# safepoint.  B.2 removes that restriction: it erases the lock anyway and marks
+# each such safepoint's DeoptBundle eliminated, so the recorder emits a
+# MonitorValue(eliminated=true) and relock_objects() re-acquires the erased
+# monitor via ObjectSynchronizer::slow_enter instead of asserting is_locked().
+#
+# synchronizedWithCall is that shape: its `synchronized (h)` body runs a counted
+# loop (bound by N, scramble body) whose backedge safepoint poll -- plus the
+# CompileCommand-excluded b2Identity call -- is a deopt-capable safepoint the
+# monitor is held across, so the EA region walk collects its statepoint id.
+#
+# +DeoptimizeALot is the safety net: it makes the in-region call deopt with the
+# monitor held, so the eliminated-MonitorValue path actually runs.  A wrong
+# elision shows up as the relock assert / NPE / SIGSEGV markers below.
+# ===========================================================================
+LOG15="$TMP_DIR/scenario15.log"
+echo "=== [15/15] LOCK ELISION B.2: +YuhuLockElision + in-region call + DeoptimizeALot ==="
+ir_clean
+"$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
+    -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
+    -XX:+YuhuLockElision -XX:+YuhuTraceLockElision \
+    -XX:+DeoptimizeALot \
+    -XX:CompileCommand=exclude,com/example/EscAnalysisTest,b2Identity \
+    -cp . com.example.EscAnalysisTest > "$LOG15" 2>&1
+rc=$?
+tier6_check "synchronizedWithCall" "$LOG15" "lock-elision-b2"
+pass_fail "lock elision B.2 + DeoptimizeALot" "$LOG15" $rc || overall_rc=1
+
+# The decision trace must name synchronizedWithCall's confined monitor as elided.
+# The B.2 suffix "(N safepoint(s) marked eliminated)" proves the in-region call
+# was seen and marked, not that the region was wrongly treated as safepoint-free.
+if grep -E 'YuhuLockElision: [^ ]*synchronizedWithCall[^ ]*  elided a confined monitor lock' "$LOG15" >/dev/null; then
+    echo "PASS: synchronizedWithCall lock elided (Phase B.2)"
+    grep -E 'YuhuLockElision: [^ ]*synchronizedWithCall[^ ]*  elided' "$LOG15" | head -1
+else
+    echo "FAIL: synchronizedWithCall lock not elided"
+    grep 'YuhuLockElision:' "$LOG15" | grep synchronizedWithCall | head -3
+    overall_rc=1
+fi
+
+# B.2 proof: the region is NOT safepoint-free, so the trace must carry the
+# "(N safepoint(s) marked eliminated)" suffix -- i.e. the loop backedge poll was
+# actually collected and marked, not the B.1 "safepoint-free region" branch.  If
+# this fails, the fixture's poll did not survive folding into the EA region walk.
+if grep -E 'YuhuLockElision: [^ ]*synchronizedWithCall[^ ]*  elided a confined monitor lock \([0-9]+ safepoint\(s\) marked eliminated\)' "$LOG15" >/dev/null; then
+    echo "PASS: synchronizedWithCall in-region safepoint(s) marked eliminated (B.2 path taken)"
+else
+    echo "FAIL: synchronizedWithCall elided but no safepoint marked eliminated (B.2 path not exercised -- region poll missing)"
+    grep -E 'YuhuLockElision: [^ ]*synchronizedWithCall' "$LOG15" | head -3
+    overall_rc=1
+fi
+
+# Elision must not change the escape verdict: still NoEscape (object heap-allocated).
+if grep -E 'EscAnalysisTest::synchronizedWithCall[^ ]* +alloc size=.*-> NoEscape' "$LOG15" >/dev/null; then
+    echo "PASS: synchronizedWithCall still NoEscape under +YuhuLockElision"
+else
+    echo "FAIL: synchronizedWithCall lost its NoEscape verdict under +YuhuLockElision"
+    grep 'EscAnalysisTest::synchronizedWithCall' "$LOG15" | grep 'alloc size=' | head -3
+    overall_rc=1
+fi
+
+# Program oracle must still hold under DeoptimizeALot: relock_objects runs during
+# the stress and must reconstruct the erased monitor cleanly (no assert/crash).
+if grep -qE 'assert|NullPointerException|SIGSEGV|Internal Error|Fatal|recovered error' "$LOG15"; then
+    echo "FAIL: scenario 15 shows a deopt/relock error marker"
+    grep -E 'assert|NullPointerException|SIGSEGV|Internal Error|Fatal|recovered error' "$LOG15" | head -6
+    overall_rc=1
+else
+    echo "PASS: no relock/reconstruction errors for B.2 elision under DeoptimizeALot"
+fi
+echo ""
+
+# ===========================================================================
+# M4.3 classifier-guard tripwire (no extra JVM run -- reuses LOG1..LOG15).
 #
 # The M4.3 guard inside classifyAllocation() downgrades a would-be NoEscape
 # allocation to ArgEscape when the anchor reached a frame slot but step 8 has
@@ -1115,7 +1198,7 @@ echo ""
 # ===========================================================================
 echo ""
 if [ "$overall_rc" -eq 0 ]; then
-    echo "test_escape_analysis.sh: ALL 14 SCENARIOS PASSED"
+    echo "test_escape_analysis.sh: ALL 15 SCENARIOS PASSED"
 else
     echo "test_escape_analysis.sh: FAILURES DETECTED (rc=$overall_rc)"
 fi

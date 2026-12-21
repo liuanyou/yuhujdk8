@@ -473,6 +473,16 @@ void YuhuDebugInformationRecorder::attach_scalar_object(uint64_t statepoint_id, 
     bundle->scalar_objects->append(new (_arena) ScalarObjectInfo(object_index, pool_index, slot_kind, slot_index));
 }
 
+// Lock elision Phase B.2: the escape-analysis pass calls this for every deopt-capable
+// safepoint found inside a synchronized region whose monitorenter/monitorexit stub calls
+// were erased.  Setting the flag makes the MonitorValue emission below pass eliminated=true
+// so relock_objects calls slow_enter instead of asserting the (now unlocked) owner.
+void YuhuDebugInformationRecorder::mark_lock_eliminated(uint64_t statepoint_id) {
+    DeoptBundle* bundle = lookup_deopt_bundle(statepoint_id);
+    if (bundle == NULL) return;  // tolerated: site not deopt-capable or already eliminated
+    bundle->lock_eliminated = true;
+}
+
 void YuhuDebugInformationRecorder::register_global_var(uint64_t unique_id, GlobalVarType global_var_type, uint64_t target_value, jobject jobj) {
     int index = _global_var_entries->find(&unique_id, [](void* token, GlobalVarEntry* entry) -> bool {
         return *((uint64_t*)token) == entry->unique_id;
@@ -1321,7 +1331,7 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                         ScopeValue *scopeValue = new LocationValue(Location::new_stk_loc(Location::oop, monitor_object_offset_in_bytes));
                         Location basicLockLoc = Location::new_stk_loc(Location::normal, monitor_object_offset_in_bytes - wordSize);
 
-                        monitors->append(new MonitorValue(scopeValue, basicLockLoc));
+                        monitors->append(new MonitorValue(scopeValue, basicLockLoc, bundle->lock_eliminated));
                     }
                 }
                 // Create DebugTokens from the ScopeValue arrays

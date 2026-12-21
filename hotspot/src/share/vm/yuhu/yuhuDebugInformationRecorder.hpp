@@ -133,6 +133,12 @@ public:
     GrowableArray<MirrorFieldInfo*>* mirror_fields = NULL;
     // M4.1: per-candidate metadata (klass, slot) for ObjectValue construction.
     GrowableArray<ScalarObjectInfo*>* scalar_objects = NULL;
+    // Lock elision Phase B.2: when the escape-analysis pass erases the lock stub
+    // calls in a synchronized region that contains deopt-capable safepoints, it
+    // marks those safepoints' bundles here.  The MonitorValue emission below then
+    // passes eliminated=true, so relock_objects() calls ObjectSynchronizer::slow_enter
+    // to re-acquire the erased lock instead of asserting owner()->is_locked().
+    bool lock_eliminated = false;
 };
 
 class GlobalVarEntry : public ResourceObj {
@@ -541,6 +547,11 @@ public:
   jobject lookup_klass_mirror(int pool_idx);
 
   void attach_scalar_object(uint64_t statepoint_id, int object_index, int pool_index, uint8_t slot_kind, int slot_index);
+
+  // Lock elision Phase B.2: mark the DeoptBundle for `statepoint_id` as having
+  // an eliminated lock, so MonitorValue emission passes eliminated=true and
+  // relock_objects re-acquires the erased monitor at deopt time.
+  void mark_lock_eliminated(uint64_t statepoint_id);
 
   void register_global_var(uint64_t unique_id, GlobalVarType global_var_type, uint64_t target_value, jobject jobj = NULL);
 

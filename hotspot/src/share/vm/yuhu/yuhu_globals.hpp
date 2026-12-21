@@ -176,16 +176,17 @@
           "runtime stub calls for a NoEscape allocation whose ONLY demotion was a "   \
           "confined monitor, so a lock on a thread-local object costs nothing.  The "  \
           "object stays heap-allocated (this is independent of YuhuScalarReplacement)" \
-          ", and only the locking side effects are removed.  Phase B.1 applies the "   \
-          "elision only to a synchronized region that holds no other safepoint, so "   \
-          "no deopt can observe the region mid-lock and the existing relock_objects "   \
-          "path is never needed; a region that keeps the monitor across a call or a "   \
-          "loop is left untouched.  Off by default: requires YuhuEscapeAnalysis.")      \
+          ", and only the locking side effects are removed.  Elision applies to any "   \
+          "confined synchronized region; a region that keeps the monitor across a "     \
+          "deopt-capable safepoint (call or poll) has that safepoint's MonitorValue "   \
+          "emitted with eliminated=true, so relock_objects re-acquires the erased "     \
+          "lock before the interpreter resumes.  Off by default: requires "             \
+          "YuhuEscapeAnalysis.")                                                        \
                                                                               \
   develop(bool, YuhuTraceLockElision, false,                                  \
           "Print per-method lock-elision decisions of YuhuLockElision: whether a "  \
-          "confined monitor's stub calls were erased or retained because a safepoint"  \
-          " holds the lock.")                                                 \
+          "confined monitor's stub calls were erased and, for Phase B.2 regions, "  \
+          "how many in-region safepoints were marked eliminated.")              \
                                                                               \
   product(ccstr, YuhuOptimizationLevel, "Default",                           \
           "The optimization level passed to LLVM, possible values: None, Less, Default and Agressive") \

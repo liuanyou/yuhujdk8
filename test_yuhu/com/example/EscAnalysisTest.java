@@ -28,8 +28,18 @@ package com.example;
  *                                         Phase A: the confined monitor is
  *                                         decoupled from the escape verdict, so
  *                                         the lock alone no longer demotes it;
- *                                         the object still keeps its runtime
- *                                         lock, so scalarization stays gated off)
+ *                                         under +YuhuLockElision the region is
+ *                                         safepoint-free, so Phase B.1 erases the
+ *                                         lock stub calls and the object stays
+ *                                         heap-allocated)
+ *   synchronizedWithCall -> NoEscape, not scalar-replaced; the region runs a
+ *                                         counted loop whose backedge safepoint
+ *                                         poll (plus a non-inlined b2Identity call)
+ *                                         keeps the monitor live across a
+ *                                         deopt-capable safepoint -> under
+ *                                         +YuhuLockElision Phase B.2 erases the lock
+ *                                         and marks those safepoints' MonitorValue
+ *                                         eliminated so relock_objects re-acquires it
  *   localViaCtor       -> NoEscape iff YuhuInlineInitializers is on AND
  *                         YuhuLLVMInlining is on (CtorHolder.<init> inlined,
  *                         v/w stores visible as own-object stores).
@@ -253,6 +263,83 @@ public class EscAnalysisTest {
     // -----------------------------------------------------------------
     // M3-pre fixtures: allocation whose fields are written by <init>.
     // -----------------------------------------------------------------
+
+    /** (B.2) A helper called from inside a confined synchronized region.  It is
+     *  excluded from compilation via CompileCommand so the caller keeps a real
+     *  non-inlined call site there.  The region also carries a counted loop whose
+     *  backedge safepoint poll is the deopt-capable call that Phase B.2 marks
+     *  eliminated: the erased monitor is logically held across it, so relock_objects
+     *  re-acquires the lock at deopt.  Body stays trivial for the oracle. */
+    static int b2Identity(int x) { return x; }
+
+    /** (B.2) synchronized region holding a counted loop (backedge safepoint poll)
+     *  plus a non-inlined call, both of which keep the monitor live across a
+     *  deopt-capable safepoint. */
+    static long synchronizedWithCall(int N) {
+        PrimHolder h = new PrimHolder();
+        h.a = N + 1;
+        synchronized (h) {
+            // The loop bound is N (not a constant) and its body is an XOR/shift
+            // scramble, so the backedge -- and Yuhu's safepoint poll on it --
+            // survives LLVM folding into EA, where the region walk collects its id.
+            int v = h.a;
+            int s = 0;
+            for (int j = 0; j < N; j++) {
+                v += b2Identity(j);
+                s = (s ^ (j * 0x9e3779b9)) + (s << 3) + (s >>> 2);
+            }
+            h.a = (v + s) * 3;
+        }
+
+        long acc = h.b;                 // always the Java default 0
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ h.a) + 1;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + h.a;
+    }
+
+    static long synchronizedWithCallOracle(int N) {
+        // Mirror the region's int arithmetic exactly (b2Identity is the identity).
+        int v = N + 1;
+        int s = 0;
+        for (int j = 0; j < N; j++) {
+            v += j;
+            s = (s ^ (j * 0x9e3779b9)) + (s << 3) + (s >>> 2);
+        }
+        int ha = (v + s) * 3;
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ ha) + 1;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + ha;
+    }
 
     /** Primitive-field holder whose constructor writes both fields.
      *  With YuhuInlineInitializers on and YuhuLLVMInlining on, this class's
@@ -1037,6 +1124,8 @@ public class EscAnalysisTest {
             check("warm-escaping",  escaping(warmN),  escapingOracle(warmN));
             check("warm-sync",      synchronizedHolder(warmN),
                   synchronizedHolderOracle(warmN));
+            check("warm-syncCall",  synchronizedWithCall(warmN),
+                  synchronizedWithCallOracle(warmN));
             check("warm-ctor",      localViaCtor(warmN),
                   localViaCtorOracle(warmN));
             check("warm-ref",       viaRefCtor(warmN),
@@ -1071,6 +1160,8 @@ public class EscAnalysisTest {
             check("big-escaping",  escaping(bigN),  escapingOracle(bigN));
             check("big-sync",      synchronizedHolder(bigN),
                   synchronizedHolderOracle(bigN));
+            check("big-syncCall",  synchronizedWithCall(bigN),
+                  synchronizedWithCallOracle(bigN));
             check("big-ctor",      localViaCtor(bigN),
                   localViaCtorOracle(bigN));
             check("big-ref",       viaRefCtor(bigN),
