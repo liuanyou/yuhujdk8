@@ -170,6 +170,23 @@
   develop(bool, YuhuTraceScalarReplacement, false,                                   \
           "Trace scalar replacement 8 steps and work with YuhuDumpIRToFile flag to dump IR") \
                                                                               \
+  /* lock elision (Phase A classification is under YuhuEscapeAnalysis) */     \
+  product(bool, YuhuLockElision, false,                                       \
+          "When YuhuEscapeAnalysis is also on, erase the monitorenter/monitorexit "  \
+          "runtime stub calls for a NoEscape allocation whose ONLY demotion was a "   \
+          "confined monitor, so a lock on a thread-local object costs nothing.  The "  \
+          "object stays heap-allocated (this is independent of YuhuScalarReplacement)" \
+          ", and only the locking side effects are removed.  Phase B.1 applies the "   \
+          "elision only to a synchronized region that holds no other safepoint, so "   \
+          "no deopt can observe the region mid-lock and the existing relock_objects "   \
+          "path is never needed; a region that keeps the monitor across a call or a "   \
+          "loop is left untouched.  Off by default: requires YuhuEscapeAnalysis.")      \
+                                                                              \
+  develop(bool, YuhuTraceLockElision, false,                                  \
+          "Print per-method lock-elision decisions of YuhuLockElision: whether a "  \
+          "confined monitor's stub calls were erased or retained because a safepoint"  \
+          " holds the lock.")                                                 \
+                                                                              \
   product(ccstr, YuhuOptimizationLevel, "Default",                           \
           "The optimization level passed to LLVM, possible values: None, Less, Default and Agressive") \
                                                                               \

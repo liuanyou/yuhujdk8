@@ -1966,6 +1966,157 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
   }
 }
 
+// -----------------------------------------------------------------------------
+// Lock elision Phase B.1.
+//
+// Erase the monitorenter/monitorexit runtime stub calls for a confined
+// allocation.  The object stays heap-allocated (unlike scalar replacement); only
+// the locking side effects are removed, which is the classic lock-elision win and
+// is sound because a NoEscape object is never reachable by another thread, so its
+// monitor can never be contended and its happens-before edges are vacuous.
+//
+// The correctness bar is deoptimization: if the frame deopts while the monitor is
+// logically held, HotSpot's relock_objects() re-acquires every MonitorValue marked
+// eliminated and asserts a non-eliminated owner is already locked.  If we removed
+// the lock but left such a bundle, that assert trips.  So B.1 elides ONLY when no
+// safepoint is reachable while the lock is held -- i.e. the synchronized region
+// contains no call/poll that could deopt mid-lock.  Then there is no surviving
+// bundle that claims the lock, relock is never consulted, and no recorder change
+// is needed.  A region that does hold the monitor across a safepoint is left
+// untouched (that is Phase B.2, which must thread an eliminated MonitorValue).
+//
+// Scope for B.1 is deliberately narrow and conservative:
+//   * the whole method must lock ONLY this object (every !yuhu.monitor.slot store
+//     writes the anchor itself), so frame-slot reuse cannot make a foreign object's
+//     lock call look like ours;
+//   * there must be both an enter and an exit inside this compiled scope (the
+//     monitorenter/monitorexit are block-structured and share the BasicObjectLock);
+//   * no other deopt-capable call may be reachable from an enter along a path that does
+//     not first pass an exit.  "Deopt-capable" is determined authoritatively by
+//     reading the "statepoint-id" function-index attribute and querying the
+//     recorder's CallSiteType: unwind_call (num_monitors already fudged/released to
+//     0 in the bundle) and leaf_call (recorder skips add_safepoint so no OopMap or
+//     deopt handler at this PC) are safe; vm_call, safepoint_poll, java_call,
+//     deopt_call and inlinee_call can trigger a relock_objects that asserts the
+//     erased monitor was held.
+static bool couldDeoptHoldingMonitor(const CallBase *CB) {
+  if (const Function *Cal = CB->getCalledFunction()) {
+    StringRef N = Cal->getName();
+    // llvm.* intrinsics (lifetimes, memintrinsics) are not Yuhu-tracked call
+    // sites: they carry no statepoint-id and cannot trigger a deopt.
+    if (N.starts_with("llvm."))
+      return false;
+  }
+  // Authoritative determination: read the "statepoint-id" function-index attribute
+  // that call_vm / safepoint_poll / check_null / java_call / go_unwind emission sites
+  // attach to every deopt-capable call, then look up the recorder's CallSiteType.
+  // A call without the attribute is a pure helper (InlineAsm encode, unregistered
+  // computation) that cannot trigger a deopt at this PC.
+  if (!CB->getAttributes().hasFnAttr("statepoint-id"))
+    return false;
+  StringRef SID = CB->getAttributes()
+                      .getAttributeAtIndex(AttributeList::FunctionIndex,
+                                           "statepoint-id")
+                      .getValueAsString();
+  long long V = 0;
+  if (SID.getAsInteger(10, V))
+    return false;
+  CallSiteType CST = YuhuDebugInformationRecorder::get()
+      ->get_call_site_type_by_statepoint_id(static_cast<uint64_t>(V));
+  // unwind_call: the enter site's check_pending_exception fudges num_monitors(-1)
+  // before the bundle is registered, and release_lock decrements before its call.
+  // The bundle at an unwind_call describes zero held monitors -> relock_objects
+  // never re-acquires, so this is not a hazard.
+  if (CST == CallSiteType::unwind_call)
+    return false;
+  // leaf_call: the recorder skips add_safepoint / end_safepoint for leaf_call, so
+  // no OopMap and no deopt handler is reachable at the call's return PC.  LLVM
+  // wraps it in a gc.statepoint (the frame is GC-stoppable for register
+  // allocation), but the runtime deopt path cannot be entered at that PC ->
+  // relock_objects is never consulted with the monitor held.  Safe to elide past.
+  if (CST == CallSiteType::leaf_call)
+    return false;
+  // vm_call / safepoint_poll / java_call / deopt_call / inlinee_call: can trigger
+  // a deopt with the monitor logically held -> Phase B.2 territory.  Refuse.
+  return true;
+}
+
+static bool elideLocksForAnchor(llvm::Instruction *Anchor, Function &F,
+                                const llvm::DataLayout &DL) {
+  // (1) Every monitor-slot store in the function must lock exactly this object.
+  bool anyMonitorStore = false;
+  for (llvm::Instruction &I : instructions(F)) {
+    const auto *SI = dyn_cast<StoreInst>(&I);
+    if (SI == nullptr || !SI->getMetadata("yuhu.monitor.slot"))
+      continue;
+    anyMonitorStore = true;
+    if (SI->getValueOperand() != Anchor)
+      return false;  // a second locked object: attribution is ambiguous (B.2)
+  }
+  if (!anyMonitorStore)
+    return false;  // Phase A flagged it, but no named monitor slot is present
+
+  // (2) Collect the lock calls; require a balanced enter + exit in this scope.
+  SmallVector<CallBase *, 4> Locks;
+  bool AnyEnter = false, AnyExit = false;
+  for (llvm::Instruction &I : instructions(F)) {
+    auto *CB = dyn_cast<CallBase>(&I);
+    if (CB == nullptr)
+      continue;
+    if (CB->getMetadata("yuhu.lock_enter")) {
+      Locks.push_back(CB);
+      AnyEnter = true;
+    } else if (CB->getMetadata("yuhu.lock_exit")) {
+      Locks.push_back(CB);
+      AnyExit = true;
+    }
+  }
+  if (!AnyEnter || !AnyExit)
+    return false;  // enter/exit not both in this compiled scope
+
+  // (3) Region guard: no surviving safepoint reachable while the monitor is held.
+  //     Forward walk from each enter, stopping at a block that carries one of our
+  //     exit calls (past it the lock is released).  Over-approximating the region
+  //     is safe: refusing on a false positive only keeps a lock that B.2 could
+  //     remove later, whereas eliding across a real held safepoint is a deopt crash.
+  DenseSet<CallBase *> LockSet(Locks.begin(), Locks.end());
+  SmallVector<const BasicBlock *, 8> Work;
+  for (CallBase *CB : Locks)
+    if (CB->getMetadata("yuhu.lock_enter"))
+      Work.push_back(CB->getParent());
+  SmallPtrSet<const BasicBlock *, 16> Visited;
+  while (!Work.empty()) {
+    const BasicBlock *BB = Work.pop_back_val();
+    if (!Visited.insert(BB).second)
+      continue;
+    bool EndsHere = false;
+    for (const llvm::Instruction &I : *BB) {
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (CB == nullptr)
+        continue;
+      if (LockSet.count(CB)) {
+        if (CB->getMetadata("yuhu.lock_exit"))
+          EndsHere = true;
+        continue;  // our own lock calls are what we are removing, not a hazard
+      }
+      if (couldDeoptHoldingMonitor(CB))
+        return false;  // a safepoint holds the monitor -> Phase B.2 territory
+    }
+    if (EndsHere)
+      continue;  // stop expanding at the exit
+    for (const BasicBlock *Succ : successors(BB))
+      Work.push_back(Succ);
+  }
+
+  // (4) Provably safepoint-free: erase every attributed lock call.  Each returns
+  //     void and has no users, so removal is a straight eraseFromParent; the
+  //     surrounding pending-exception loads/branches stay as inert polls and
+  //     RS4GC never sees a statepoint for a call that is gone.
+  for (CallBase *CB : Locks)
+    CB->eraseFromParent();
+  return true;
+}
+
 } // end anonymous namespace
 
 namespace llvm {
@@ -1980,6 +2131,11 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   // Collect NoEscape+primitive allocations for the M3 transform.
   struct Candidate { Instruction *Anchor; uint64_t Size; SmallVector<const StoreInst*, 32> SlotOops; bool OopSlotHasDifferentAllocas; SlotHandoff Handoff; BarrierPlan Plan; bool SharedBarrierRegion; };
   SmallVector<Candidate, 4> ScalarCandidates;
+
+  // Lock elision Phase B.1: anchors of NoEscape objects whose only demotion was a
+  // confined monitor.  They are never in ScalarCandidates (scalarReplace is gated off
+  // while Handoff.LockedConfined), so this list is disjoint from the scalarization one.
+  SmallVector<Instruction *, 4> LockCandidates;
 
   // Map of every frame-slot load/store in this (post-inlining) function, so the
   // walk can cross a spill -> reload hop instead of having to guess whether
@@ -2113,6 +2269,11 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
 
     if (willReplace)
       ScalarCandidates.push_back({&I, Size, SlotOops, false, Handoff, Plan, false});
+    // Lock elision Phase B.1: queue the anchor for the region guard below.  The push
+    // only records Phase A's verdict; elideLocksForAnchor re-verifies that the whole
+    // synchronized region is safepoint-free before erasing anything.
+    if (YuhuLockElision && St == YuhuEscapeState::NoEscape && Handoff.LockedConfined)
+      LockCandidates.push_back(&I);
   }
 
   // M4 step 0 guard: no two candidates may claim the same barrier region.  They cannot,
@@ -2155,7 +2316,27 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
            << NumOfOopSlotHasDifferentAllocas << "), " << ArgEsc << " ArgEscape, " << GlobEsc << " GlobalEscape\n";
   }
 
-  if (ScalarCandidates.empty() || NumOfOopSlotHasDifferentAllocas == ScalarCandidates.size())
+  // Lock elision Phase B.1: for each confined-monitor candidate, drop the
+  // monitorenter/monitorexit runtime stub calls when the synchronized region holds no
+  // other safepoint, so the object stays heap-allocated but the lock costs nothing and
+  // no deopt can observe the frame mid-lock (the relock_objects path is never reached).
+  // Runs before the early return because these objects are deliberately absent from
+  // ScalarCandidates, yet erasing their calls still invalidates the analysis results.
+  bool LockElided = false;
+  for (Instruction *A : LockCandidates) {
+    const bool Elided = elideLocksForAnchor(A, F, F.getDataLayout());
+    if (YuhuTraceLockElision) {
+      errs() << "YuhuLockElision: " << F.getName() << "  "
+             << (Elided ? "elided a confined monitor lock (safepoint-free region)"
+                        : "retained the lock (a safepoint holds the monitor: Phase B.2)")
+             << "\n";
+    }
+    if (Elided)
+      LockElided = true;
+  }
+
+  if ((ScalarCandidates.empty() || NumOfOopSlotHasDifferentAllocas == ScalarCandidates.size()) &&
+      !LockElided)
     return PreservedAnalyses::all();
 
   // M3 scalar-replacement transform: rewrite each candidate from a heap
