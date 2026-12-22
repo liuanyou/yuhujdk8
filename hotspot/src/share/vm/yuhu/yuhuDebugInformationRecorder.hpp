@@ -139,6 +139,14 @@ public:
     // passes eliminated=true, so relock_objects() calls ObjectSynchronizer::slow_enter
     // to re-acquire the erased lock instead of asserting owner()->is_locked().
     bool lock_eliminated = false;
+    // Lock elision Phase C.2: when the erased-lock object is ALSO scalar-replaced
+    // (its heap allocation folded into an alloca and reconstructed as an ObjectValue
+    // at deopt), the escape-analysis pass records that candidate's object_index here.
+    // The MonitorValue emission then binds its owner to that ObjectValue instead of
+    // the frame-slot LocationValue (the slot no longer holds a live oop), and the
+    // OopMap drops the now-dead monitor-object root claim.  -1 means the lockee stayed
+    // a heap object (Phase B.2), so the frame-slot owner + root claim are still used.
+    int lock_object_index = -1;
 };
 
 class GlobalVarEntry : public ResourceObj {
@@ -552,6 +560,13 @@ public:
   // an eliminated lock, so MonitorValue emission passes eliminated=true and
   // relock_objects re-acquires the erased monitor at deopt time.
   void mark_lock_eliminated(uint64_t statepoint_id);
+
+  // Lock elision Phase C.2: the erased-lock object is also scalar-replaced, so this
+  // bundle's eliminated MonitorValue must bind its owner to the lockee's ObjectValue
+  // (identified by `object_index` in this site's scalar-object pool) rather than the
+  // frame slot.  Implies the bundle is lock_eliminated; also used to skip the
+  // monitor-object OopMap root claim, since no live oop remains at that slot.
+  void record_scalar_lock_owner(uint64_t statepoint_id, int object_index);
 
   void register_global_var(uint64_t unique_id, GlobalVarType global_var_type, uint64_t target_value, jobject jobj = NULL);
 

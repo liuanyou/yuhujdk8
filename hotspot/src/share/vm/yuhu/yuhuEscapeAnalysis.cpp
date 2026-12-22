@@ -1815,6 +1815,87 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
   }
   dump_stage("post_step6");
 
+  // 6b. Preserve Java's default value for primitive instance fields that this
+  //     compiled scope reads but never writes.  A heap object's body is zero-filled
+  //     by do_new's memset, which step 4 just erased, and step 4's "every live byte
+  //     is covered by an explicit store" premise only holds for fields the method
+  //     actually writes.  A getfield of a never-written primitive (e.g. `long b;`
+  //     read via `long acc = h.b;`) therefore has no reaching store, and the SROA
+  //     that runs after this pass collapses the alloca load to `undef`, seeding the
+  //     accumulator with garbage (the observed warm-syncCall +20).  This is the
+  //     primitive analogue of the reference-side rule that refuses a candidate on
+  //     Out_HasRefFieldRead, and of C2's PhaseMacroExpand::value_from_mem returning
+  //     zerocon for an unstored field.  Fold each such read to a typed zero
+  //     constant (Constant::getNullValue = 0 / 0.0 / false, the JVM allocation
+  //     default for that exact type); a non-zero field value always arrives through
+  //     a store, which SROA already forwards, so the never-written branch is the
+  //     only one needing help.  Flow-insensitive by design (a store anywhere marks
+  //     the field written), matching the ref-side facts.  Pointer (addrspace(1)) and
+  //     volatile loads are left untouched.  The deopt side needs nothing here: step
+  //     8 mirrors only written fields and realloc_objects recreates an unwritten one
+  //     zeroed.
+  {
+    const llvm::DataLayout &FieldLayout = F.getDataLayout();
+    const unsigned FieldStart = oopHeaderSize();
+    // Every byte range any store through the alloca writes, at or past the header.
+    llvm::SmallVector<std::pair<uint64_t, uint64_t>, 8> WrittenRanges;  // [off, off+size)
+    for (llvm::BasicBlock &BB : F) {
+      for (llvm::Instruction &I : BB) {
+        auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I);
+        if (SI == nullptr)
+          continue;
+        uint64_t Off = 0;
+        if (!constantOffsetFromAlloca(SI->getPointerOperand(), Alloca, Off))
+          continue;
+        if (Off < FieldStart)
+          continue;
+        uint64_t Sz = FieldLayout.getTypeStoreSize(SI->getValueOperand()->getType());
+        WrittenRanges.push_back({Off, Off + Sz});
+      }
+    }
+    // Snapshot first: erasing a load can drop the GEP feeding it.
+    llvm::SmallVector<llvm::LoadInst *, 8> FoldLoads;
+    for (llvm::BasicBlock &BB : F) {
+      for (llvm::Instruction &I : BB) {
+        auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I);
+        if (LI == nullptr)
+          continue;
+        llvm::Type *LT = LI->getType();
+        if (!(LT->isIntegerTy() || LT->isFloatTy() || LT->isDoubleTy()))
+          continue;  // reference / narrowOop loads keep their existing handling
+        if (LI->isVolatile())
+          continue;  // SROA refuses volatile traffic; preserve semantics
+        uint64_t Off = 0;
+        if (!constantOffsetFromAlloca(LI->getPointerOperand(), Alloca, Off))
+          continue;
+        if (Off < FieldStart)
+          continue;
+        uint64_t End = Off + FieldLayout.getTypeStoreSize(LT);
+        bool Written = false;
+        for (const auto &R : WrittenRanges) {
+          if (Off < R.second && R.first < End) {  // byte-range overlap
+            Written = true;
+            break;
+          }
+        }
+        if (Written)
+          continue;  // SROA forwards the reaching store
+        FoldLoads.push_back(LI);
+      }
+    }
+    for (llvm::LoadInst *LI : FoldLoads) {
+      if (YuhuTraceScalarReplacement) {
+        uint64_t Off = 0;
+        (void)constantOffsetFromAlloca(LI->getPointerOperand(), Alloca, Off);
+        errs() << "YuhuScalarStep6b: " << F.getName() << " idx=" << Idx
+               << " folded never-written primitive field @" << Off << " -> zero\n";
+      }
+      LI->replaceAllUsesWith(llvm::Constant::getNullValue(LI->getType()));
+      LI->eraseFromParent();
+    }
+  }
+  dump_stage("post_step6b");
+
   // 7. Erase the slow-path allocation call.  The call is void-returning (it
   //    writes to thread->vm_result which the now-dead load read back), so it
   //    has no SSA value users.  We find it via its metadata tag.
@@ -2051,7 +2132,8 @@ static bool couldDeoptHoldingMonitor(const CallBase *CB, uint64_t *SidOut = null
 
 static bool elideLocksForAnchor(llvm::Instruction *Anchor, Function &F,
                                 const llvm::DataLayout &DL,
-                                unsigned *NumMarkedSafepoints = nullptr) {
+                                unsigned *NumMarkedSafepoints = nullptr,
+                                SmallVectorImpl<uint64_t> *MarkedSids = nullptr) {
   // (1) Every monitor-slot store in the function must lock exactly this object.
   bool anyMonitorStore = false;
   for (llvm::Instruction &I : instructions(F)) {
@@ -2140,6 +2222,11 @@ static bool elideLocksForAnchor(llvm::Instruction *Anchor, Function &F,
     Rec->mark_lock_eliminated(Sid);
   if (NumMarkedSafepoints)
     *NumMarkedSafepoints = static_cast<unsigned>(MarkStatepointIds.size());
+  // Phase C.2: hand the marked ids to the caller so it can upgrade each bundle to a
+  // scalar lock owner (record_scalar_lock_owner) once the candidate's eligibility for
+  // scalarization across these safepoints is confirmed.  Behavior unchanged when null.
+  if (MarkedSids)
+    MarkedSids->append(MarkStatepointIds.begin(), MarkStatepointIds.end());
   return true;
 }
 
@@ -2162,6 +2249,26 @@ static void eraseMonitorSlotStores(Function &F) {
         Stores.push_back(SI);
   for (llvm::StoreInst *SI : Stores)
     SI->eraseFromParent();
+}
+
+// Lock elision Phase C.2: extract the statepoint id a yuhu.slot.oop home store registers
+// its object at (metadata operand 0, same shape scalarReplace's attach reads at step 1).
+// Used by the elision loop's eligibility guard: a marked in-region safepoint can only
+// scalarize the lockee if some home store registers the candidate at that very site,
+// because the site's DeoptBundle is where attach_scalar_object will create the
+// ObjectValue that the eliminated MonitorValue binds its owner to.
+static bool slotOopStatepointId(const StoreInst *SI, uint64_t *SidOut) {
+  const MDNode *T = SI->getMetadata("yuhu.slot.oop");
+  if (T == nullptr || T->getNumOperands() < 1)
+    return false;
+  const auto *CAM = dyn_cast_or_null<ConstantAsMetadata>(T->getOperand(0));
+  if (CAM == nullptr)
+    return false;
+  const auto *CI = dyn_cast<ConstantInt>(CAM->getValue());
+  if (CI == nullptr)
+    return false;
+  *SidOut = static_cast<uint64_t>(CI->getSExtValue());
+  return true;
 }
 
 } // end anonymous namespace
@@ -2299,9 +2406,9 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     // (no bundle claims the monitor), also erases the slot store and scalarizes.  A region
     // that keeps the monitor across a safepoint (Phase B.2) keeps the object on the heap.
     // Reserved now, confirmed or dropped by the elision pass via Candidate::DeferToElision.
-    // willReplace and C1Candidate are mutually exclusive (they test !LockedConfined vs
+    // willReplace and LockedScalarCandidate are mutually exclusive (they test !LockedConfined vs
     // LockedConfined), so an anchor produces at most one ScalarCandidates entry.
-    const bool C1Candidate = ScalarBase && Handoff.LockedConfined && YuhuLockElision;
+    const bool LockedScalarCandidate = ScalarBase && Handoff.LockedConfined && YuhuLockElision;
 
     if (YuhuTraceEscapeAnalysis) {
       errs() << "YuhuEscapeAnalysis: " << F.getName() << "  alloc size=" << Size
@@ -2337,12 +2444,12 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
 
     // ONE entry per anchor, decided by a single disjoint predicate pair:
     //   willReplace (unlocked)   -> committed immediately (DeferToElision=false);
-    //   C1Candidate (locked)     -> committed DEFERRED (DeferToElision=true), rewritten only
+    //   LockedScalarCandidate (locked) -> committed DEFERRED (DeferToElision=true), rewritten only
     //                                once the elision pass below proves the region
     //                                safepoint-free; otherwise it drops back to heap.
     // Because the two are mutually exclusive on Handoff.LockedConfined, an anchor is never
     // pushed to ScalarCandidates twice, so it can never be scalarized twice below.
-    const bool Defer = C1Candidate;
+    const bool Defer = LockedScalarCandidate;
     if (willReplace || Defer)
       ScalarCandidates.push_back({&I, Size, SlotOops, false, Handoff, Plan, false, /*DeferToElision=*/Defer});
     // Lock elision Phase B/C: queue every confined-monitor NoEscape anchor for stub-call
@@ -2407,17 +2514,62 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   // monitor), which is exactly why the confirmation is gated on NumMarked == 0.
   // Runs before the early return because erasing calls/invalidating IR must mark the
   // analysis results unpreserved even for objects that never reach the transform.
+  //
+  // Phase C.2 lifts the NumMarked == 0 gate: when every marked in-region safepoint's
+  // bundle registers the lockee as a scalar object (a yuhu.slot.oop home store exists at
+  // that statepoint id, the exact sites step 1's attach_scalar_object feeds), upgrade
+  // each marked bundle via record_scalar_lock_owner: the recorder then binds the
+  // eliminated MonitorValue's owner to the lockee's ObjectValue and drops the monitor-
+  // slot OopMap root claim, so realloc_objects materializes the lockee and relock_objects
+  // slow_enters it at deopt.  The slot store can then be erased like C.1: after the B.2
+  // stub-call erasure and this owner rebinding, nothing reads the slot anymore.  A
+  // marked site WITHOUT a lockee registration refuses C.2 and keeps the plain B.2 heap
+  // behavior (LocationValue owner + slot root claim).
   bool LockElided = false;
+  YuhuDebugInformationRecorder *Rec = YuhuDebugInformationRecorder::get();
   for (LockCand &LC : LockCandidates) {
     unsigned NumMarked = 0;
-    const bool Elided = elideLocksForAnchor(LC.Anchor, F, F.getDataLayout(), &NumMarked);
+    SmallVector<uint64_t, 8> MarkedSids;
+    const bool Elided = elideLocksForAnchor(LC.Anchor, F, F.getDataLayout(), &NumMarked, &MarkedSids);
     bool ConfirmedScalar = false;
-    if (Elided && LC.ScalarIdx >= 0 && NumMarked == 0 &&
+    bool ConfirmedScalarMarked = false;
+    if (Elided && LC.ScalarIdx >= 0 &&
         !ScalarCandidates[LC.ScalarIdx].OopSlotHasDifferentAllocas &&
         !ScalarCandidates[LC.ScalarIdx].SharedBarrierRegion) {
-      eraseMonitorSlotStores(F);
-      ScalarCandidates[LC.ScalarIdx].DeferToElision = false;
-      ConfirmedScalar = true;
+      if (NumMarked == 0) {
+        eraseMonitorSlotStores(F);
+        ScalarCandidates[LC.ScalarIdx].DeferToElision = false;
+        ConfirmedScalar = true;
+      } else {
+        // C.2 eligibility guard (Change 4): every marked sid must carry the lockee.
+        // Match scalarReplace's attach predicate exactly: the store's VALUE operand is
+        // the anchor (post-RAUW the alloca) with the statepoint tag on it -- SlotOops
+        // itself only proves the anchor is one of the store's operands.
+        bool AllMarkedHaveLockee = true;
+        for (uint64_t Sid : MarkedSids) {
+          bool Registered = false;
+          for (const StoreInst *SI : ScalarCandidates[LC.ScalarIdx].SlotOops) {
+            if (SI->getValueOperand() != LC.Anchor)
+              continue;
+            uint64_t StoreSid = 0;
+            if (slotOopStatepointId(SI, &StoreSid) && StoreSid == Sid) {
+              Registered = true;
+              break;
+            }
+          }
+          if (!Registered) {
+            AllMarkedHaveLockee = false;
+            break;
+          }
+        }
+        if (AllMarkedHaveLockee) {
+          for (uint64_t Sid : MarkedSids)
+            Rec->record_scalar_lock_owner(Sid, LC.ScalarIdx);
+          eraseMonitorSlotStores(F);
+          ScalarCandidates[LC.ScalarIdx].DeferToElision = false;
+          ConfirmedScalarMarked = true;
+        }
+      }
     }
     if (YuhuTraceLockElision) {
       errs() << "YuhuLockElision: " << F.getName() << "  ";
@@ -2425,6 +2577,9 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
         errs() << "retained the lock (attribution ambiguous: a second monitor or unbalanced scope)";
       else if (ConfirmedScalar)
         errs() << "elided a confined monitor lock and scalarized the object (safepoint-free region: Phase C.1)";
+      else if (ConfirmedScalarMarked)
+        errs() << "elided a confined monitor lock and scalarized the object across " << NumMarked
+               << " safepoint(s) (Phase C.2)";
       else if (NumMarked == 0)
         errs() << "elided a confined monitor lock (safepoint-free region)";
       else

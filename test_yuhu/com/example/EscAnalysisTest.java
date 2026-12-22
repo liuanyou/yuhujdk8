@@ -40,6 +40,14 @@ package com.example;
  *                                         +YuhuLockElision Phase B.2 erases the lock
  *                                         and marks those safepoints' MonitorValue
  *                                         eliminated so relock_objects re-acquires it
+ *   synchronizedRefC2  -> same marked region shape, but on a ref-field-bearing
+ *                                         holder that is otherwise scalarizable: under
+ *                                         +YuhuScalarReplacement Phase C.2 also
+ *                                         scalarizes it -- the eliminated MonitorValue
+ *                                         binds its owner to the lockee's ObjectValue
+ *                                         (realloc_objects rebuilds it at deopt) and
+ *                                         the h.ref mirror is claimed as a GC root
+ *                                         across the mid-region safepoints
  *   localViaCtor       -> NoEscape iff YuhuInlineInitializers is on AND
  *                         YuhuLLVMInlining is on (CtorHolder.<init> inlined,
  *                         v/w stores visible as own-object stores).
@@ -320,6 +328,89 @@ public class EscAnalysisTest {
             s = (s ^ (j * 0x9e3779b9)) + (s << 3) + (s >>> 2);
         }
         int ha = (v + s) * 3;
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ ha) + 1;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + ha;
+    }
+
+    // (C.2) Stable heap object stored into the lockee's reference field.  Survives
+    // every collection, so the oracle can assert identity after deopt reconstruction
+    // (realloc_objects) of the scalarized lockee.
+    static final Object C2_PAYLOAD = new Object();
+
+    /** (C.2) Lockee with a reference field.  Same marked-region shape as
+     *  synchronizedWithCall (counted-loop backedge poll + non-inlined b2Identity),
+     *  but the object is otherwise scalarizable, so Phase C.2 scalarizes it across
+     *  the surviving safepoints: the eliminated MonitorValue's owner binds to the
+     *  lockee's ObjectValue, and the h.ref mirror rides a GC root via the
+     *  mirror-slice OopMap claim while a compaction may move C2_PAYLOAD. */
+    static class RefC2Holder { int a; Object ref; }
+
+    static long synchronizedRefC2(int N) {
+        RefC2Holder h = new RefC2Holder();
+        h.a = N + 1;
+        h.ref = C2_PAYLOAD;             // ref field live across the mid-region safepoints
+        synchronized (h) {
+            // See synchronizedWithCall: the N-bound loop + scramble keep the backedge
+            // poll alive into EA, where the region walk marks it.
+            int v = h.a;
+            int s = 0;
+            for (int j = 0; j < N; j++) {
+                v += b2Identity(j);
+                s = (s ^ (j * 0x9e3779b9)) + (s << 3) + (s >>> 2);
+            }
+            int k = (h.ref == C2_PAYLOAD) ? 1 : 0;   // always 1; reads the field in-region
+            h.a = (v + s) * 3 + k;
+        }
+        if (h.ref != C2_PAYLOAD)                 // must never fire: identity is preserved
+            return -1L;
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ h.a) + 1;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + h.a;
+    }
+
+    static long synchronizedRefC2Oracle(int N) {
+        // Same region arithmetic as synchronizedWithCallOracle, plus the in-region
+        // identity read (always 1) folded into h.a.
+        int v = N + 1;
+        int s = 0;
+        for (int j = 0; j < N; j++) {
+            v += j;
+            s = (s ^ (j * 0x9e3779b9)) + (s << 3) + (s >>> 2);
+        }
+        int ha = (v + s) * 3 + 1;
 
         long acc = 0;
         int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
@@ -1126,6 +1217,8 @@ public class EscAnalysisTest {
                   synchronizedHolderOracle(warmN));
             check("warm-syncCall",  synchronizedWithCall(warmN),
                   synchronizedWithCallOracle(warmN));
+            check("warm-syncRefC2", synchronizedRefC2(warmN),
+                  synchronizedRefC2Oracle(warmN));
             check("warm-ctor",      localViaCtor(warmN),
                   localViaCtorOracle(warmN));
             check("warm-ref",       viaRefCtor(warmN),
@@ -1162,6 +1255,8 @@ public class EscAnalysisTest {
                   synchronizedHolderOracle(bigN));
             check("big-syncCall",  synchronizedWithCall(bigN),
                   synchronizedWithCallOracle(bigN));
+            check("big-syncRefC2", synchronizedRefC2(bigN),
+                  synchronizedRefC2Oracle(bigN));
             check("big-ctor",      localViaCtor(bigN),
                   localViaCtorOracle(bigN));
             check("big-ref",       viaRefCtor(bigN),

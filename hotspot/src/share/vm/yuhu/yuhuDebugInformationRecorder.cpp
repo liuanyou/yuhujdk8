@@ -483,6 +483,18 @@ void YuhuDebugInformationRecorder::mark_lock_eliminated(uint64_t statepoint_id) 
     bundle->lock_eliminated = true;
 }
 
+// Lock elision Phase C.2: the erased-lock object is also scalar-replaced, so this site's
+// eliminated MonitorValue binds its owner to the lockee ObjectValue (identified by
+// object_index in this bundle's scalar-object pool) instead of the frame slot, and the
+// monitor-object OopMap root claim is dropped (the slot no longer holds a live oop).
+// Called by escape analysis for every marked in-region safepoint it decided to scalarize.
+void YuhuDebugInformationRecorder::record_scalar_lock_owner(uint64_t statepoint_id, int object_index) {
+    DeoptBundle* bundle = lookup_deopt_bundle(statepoint_id);
+    if (bundle == NULL) return;  // tolerated: site not deopt-capable
+    bundle->lock_eliminated = true;
+    bundle->lock_object_index = object_index;
+}
+
 void YuhuDebugInformationRecorder::register_global_var(uint64_t unique_id, GlobalVarType global_var_type, uint64_t target_value, jobject jobj) {
     int index = _global_var_entries->find(&unique_id, [](void* token, GlobalVarEntry* entry) -> bool {
         return *((uint64_t*)token) == entry->unique_id;
@@ -903,6 +915,61 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                 }
             }
 
+            // Lock elision Phase C.2: reference-field mirror homes ARE GC roots.  The
+            // gc-live loop above deliberately starts at gc_live_start, so the mirror
+            // slice [mirror_start, gc_live_start) of the deopt section is skipped there
+            // (primitive mirrors must not be claimed).  A scalarized object with ref
+            // fields can now be live across a mid-region safepoint, and the collector
+            // may compact under it, so each mirror entry whose basic type is a
+            // reference must claim its own home: compressed narrow i32 entries get
+            // set_narrowoop (OopMapStream narrowoop_value is scanned and relocated by
+            // all_do; StackValue decodes Location::narrowoop at reconstruction), wide
+            // oop entries get set_oop.  Constant/ConstantIndex entries hold no movable
+            // home (folded constants stay alive through their static/global holder),
+            // and every non-reference basic type is skipped -- claim only, never abort,
+            // so one unrootable entry does not drop the siblings' roots.
+            if (mirror_count > 0) {
+                for (int j = mirror_start; j < gc_live_start; ++j) {
+                    if (j < deopt_section_start || j >= stack_map_entry->locations->length()) {
+                        continue;  // partition guard; the verifier assert above already covers this
+                    }
+                    MirrorFieldInfo* mf = this_bundle->mirror_fields->at(j - mirror_start);
+                    uint8_t mbt = mf->basic_type;
+                    if (mbt != T_NARROWOOP && mbt != T_OBJECT && mbt != T_ARRAY) {
+                        continue;
+                    }
+                    uint8_t kind = stack_map_entry->locations->at(j)->kind;
+                    if (kind == static_cast<uint8_t>(StackMapParser::LocationKind::Register)) {
+                        uint32_t reg_num = stack_map_entry->locations->at(j)->reg_num;
+                        if (processed_register_nums.contains(reg_num)) {
+                            continue;
+                        }
+                        processed_register_nums.append(reg_num);
+                        if (mbt == T_NARROWOOP) {
+                            oopmap->set_narrowoop(VMRegImpl::as_VMReg(reg_num << 1));
+                        } else {
+                            oopmap->set_oop(VMRegImpl::as_VMReg(reg_num << 1));
+                        }
+                    } else if (kind == static_cast<uint8_t>(StackMapParser::LocationKind::Direct) ||
+                               kind == static_cast<uint8_t>(StackMapParser::LocationKind::Indirect)) {
+                        // Usually it should be sp register, same assumption as the gc-live loop
+                        assert(stack_map_entry->locations->at(j)->reg_num == 31, "Should be sp register");
+                        int32_t offset_in_bytes = stack_map_entry->locations->at(j)->offset;
+                        if (processed_stack_offsets.contains(offset_in_bytes)) {
+                            continue;
+                        }
+                        processed_stack_offsets.append(offset_in_bytes);
+                        VMReg home = YuhuStack::slot2reg(offset_in_bytes >> LogBytesPerWord);
+                        if (mbt == T_NARROWOOP) {
+                            oopmap->set_narrowoop(home);
+                        } else {
+                            oopmap->set_oop(home);
+                        }
+                    }
+                    // Constant / ConstantIndex: no movable home to root -- skipped.
+                }
+            }
+
             GrowableArray<CallSiteDeoptBundleFrameHolder*> frame_holder_chain_list;
             if (inline_node_or_method->is_inline_node()) {
                 // from child to parent
@@ -1051,7 +1118,13 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                             YUHU_STACK_MAP_LOG("[StackMap] statepoint=%llu j=%d monitor_object_offset_in_bytes: %d", (unsigned long long)bundle->statepoint_id,
                                                j, monitor_object_offset_in_bytes);
                         }
-                        oopmap->set_oop(YuhuStack::slot2reg(monitor_object_offset_in_bytes >> LogBytesPerWord));
+                        // Phase C.2: the lockee was scalarized, its monitor-slot home was
+                        // erased by EA, so the slot holds no live oop -- claiming it would
+                        // present garbage to GC.  The object itself needs no root: it does
+                        // not exist until realloc_objects materializes the ObjectValue.
+                        if (bundle->lock_object_index < 0) {
+                            oopmap->set_oop(YuhuStack::slot2reg(monitor_object_offset_in_bytes >> LogBytesPerWord));
+                        }
                     }
                 }
             }
@@ -1328,7 +1401,28 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                     for (int j = 0; j < bundle->num_monitors; ++j) {
                         int monitor_object_offset_in_bytes = (adjust_words + frame_entry->stack_words + (max_monitors - j - 1) * 2 + 1) * wordSize;
 
-                        ScopeValue *scopeValue = new LocationValue(Location::new_stk_loc(Location::oop, monitor_object_offset_in_bytes));
+                        ScopeValue *scopeValue = NULL;
+                        // Phase C.2: bind the eliminated monitor's owner to the lockee's
+                        // ObjectValue in this scope's pool (object_index = the EA candidate
+                        // index, the same key ScalarObjectInfo carries).  compiledVFrame::
+                        // monitors() then yields MonitorInfo(..., eliminated=true,
+                        // owner_is_scalar_replaced=true) and realloc_objects materializes
+                        // this ObjectValue into a fresh oop before relock_objects
+                        // slow_enters it.  On lookup miss fall back to the slot home (the
+                        // EA eligibility guard makes this unreachable; stay safe anyway).
+                        if (bundle->lock_object_index >= 0) {
+                            for (int sovh_index = 0; sovh_index < sov_holders.length(); ++sovh_index) {
+                                ScalarObjectValueHolder sovh = sov_holders.at(sovh_index);
+                                if (sovh.scalar_object->object_index == bundle->lock_object_index) {
+                                    scopeValue = sovh.scope_value;
+                                    break;
+                                }
+                            }
+                            assert(scopeValue != NULL, "C.2 lockee must have an ObjectValue in the scope pool");
+                        }
+                        if (scopeValue == NULL) {
+                            scopeValue = new LocationValue(Location::new_stk_loc(Location::oop, monitor_object_offset_in_bytes));
+                        }
                         Location basicLockLoc = Location::new_stk_loc(Location::normal, monitor_object_offset_in_bytes - wordSize);
 
                         monitors->append(new MonitorValue(scopeValue, basicLockLoc, bundle->lock_eliminated));

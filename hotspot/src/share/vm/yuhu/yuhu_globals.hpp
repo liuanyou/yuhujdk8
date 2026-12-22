@@ -184,14 +184,18 @@
           "lock before the interpreter resumes.  With YuhuScalarReplacement also on, a "  \
           "otherwise-scalarizable confined object whose region is provably safepoint-free is "  \
           "further scalarized: its BasicObjectLock slot store is erased and the heap "  \
-          "allocation folded into a stack alloca (Phase C.1).  Off by default: requires "  \
-          "YuhuEscapeAnalysis.")                                                        \
+          "allocation folded into a stack alloca (Phase C.1).  A region that keeps the "  \
+          "monitor across surviving safepoints is also scalarized when every such "  \
+          "safepoint's bundle can bind its eliminated MonitorValue owner to the "  \
+          "reconstructed ObjectValue (Phase C.2); reference-field lockees then rely on "  \
+          "the mirror-slice OopMap root claim to survive mid-region collections.  Off by "  \
+          "default: requires YuhuEscapeAnalysis.")                                        \
                                                                               \
   develop(bool, YuhuTraceLockElision, false,                                  \
           "Print per-method lock-elision decisions of YuhuLockElision: whether a "  \
           "confined monitor's stub calls were erased, whether the object was also "  \
-          "scalarized (Phase C.1), and, for Phase B.2 regions, how many in-region "  \
-          "safepoints were marked eliminated.")              \
+          "scalarized (Phase C.1, or Phase C.2 across marked safepoints), and, for "  \
+          "Phase B.2 regions, how many in-region safepoints were marked eliminated.")              \
                                                                               \
   product(ccstr, YuhuOptimizationLevel, "Default",                           \
           "The optimization level passed to LLVM, possible values: None, Less, Default and Agressive") \
