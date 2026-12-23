@@ -23,6 +23,11 @@
 // forward-declares llvm::Module, so its include order relative to the raw
 // LLVM headers below is unconstrained.
 #include "yuhu/yuhuDebugInformationRecorder.hpp"
+// M4 ref-field default-init: reuse the builder's single-source narrowOop store tag
+// (YuhuNarrowOopInvariant::mark_store) rather than re-spelling the metadata string.
+// Pulled in before the raw-LLVM block below; the header brings its own llvmHeaders.hpp,
+// which restores HotSpot's two-argument assert().
+#include "yuhu/yuhuInvariants.hpp"
 #include "oops/oop.hpp"          // oopDesc::mark_offset_in_bytes, klass_offset_in_bytes
 #include "memory/universe.hpp"    // UseCompressedClassPointers
 #include "utilities/globalDefinitions.hpp" // BasicType (T_INT/T_LONG/...) and sizeof(narrowKlass)
@@ -860,9 +865,11 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
 
   while (!Work.empty()) {
     const User *U = Work.pop_back_val();
-    errs() << "classifyAllocation U -> ";
-    U->print(errs());
-    errs() << "\n";
+    if (YuhuTraceEscapeAnalysis) {
+        errs() << "classifyAllocation U -> ";
+        U->print(errs());
+        errs() << "\n";
+    }
     if (!Visited.insert(U).second)
       continue;
 
@@ -1309,9 +1316,11 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
 // passed to an external call.
 static bool isSROAPromotable(const llvm::Value *Anchor) {
   for (const llvm::User *U : Anchor->users()) {
-      errs() << "isSROAPromotable U -> ";
-      U->print(errs());
-      errs() << "\n";
+      if (YuhuTraceEscapeAnalysis) {
+          errs() << "isSROAPromotable U -> ";
+          U->print(errs());
+          errs() << "\n";
+      }
     if (llvm::isa<llvm::GetElementPtrInst>(U))
       continue;
     if (llvm::isa<llvm::BitCastInst>(U) || llvm::isa<llvm::AddrSpaceCastInst>(U))
@@ -1508,32 +1517,62 @@ static bool readIntMetadataOp(const llvm::Instruction *I, const char *Tag,
   return false;
 }
 
-// Collects the non-static PRIMITIVE instance fields of a Klass.  Reference
-// fields (T_OBJECT / T_ARRAY) are deliberately skipped: their scalar-replacement
-// deopt mirror (Location kind + GC root claim + compressed-vs-wide encoding) is
-// unfinished, so this pass only lays down the primitive defaults and leaves the
-// reference handling on the existing refusal path for a follow-up.
+// Byte offset + JVM type of a scalar-replaced allocation's non-static instance
+// field, plus whether it is a reference (T_OBJECT / T_ARRAY) as opposed to a
+// primitive.  Reference fields used to be skipped here (their deopt mirror was
+// unfinished); step 6b now lays a dominating default store for them too -- a
+// compressed narrowOop 0 (tagged !yuhu.narrow_oop_store) or a wide ptr
+// addrspace(1) null -- which is what lets the read-without-write veto be
+// retired for the offsets this layout covers (see the gate in run()).
 //
 // do_nonstatic_fields yields fields sorted by ascending offset (see the qsort in
 // instanceKlass.cpp) and the runtime FieldReassigner walks that same order,
 // consuming two ObjectValue slots per long/double.  Recording both the byte
 // offset and the JVM BasicType here is what lets step 8 mirror the field with a
 // width that agrees with that consumer.
-class YuhuPrimitiveFieldCollector : public FieldClosure {
-public:
-  struct Field {
-    int Offset;      // byte offset from the oop start (already past the header)
-    BasicType Type;
-  };
-  llvm::SmallVector<Field, 8> Fields;
+struct YuhuFieldInfo {
+  int Offset;      // byte offset from the oop start (already past the header)
+  BasicType Type;
+  bool IsReference;
+};
 
+class YuhuFieldCollector : public FieldClosure {
+public:
+  llvm::SmallVector<YuhuFieldInfo, 8> Fields;
   void do_field(fieldDescriptor *fd) {
     BasicType bt = fd->field_type();
-    if (bt == T_OBJECT || bt == T_ARRAY)
-      return; // reference field: deferred
-    Fields.push_back({fd->offset(), bt});
+    Fields.push_back({fd->offset(), bt, bt == T_OBJECT || bt == T_ARRAY});
   }
 };
+
+// The klass-mirror pool index encoded in the allocation anchor's `!yuhu.new`
+// metadata (operand 1), or -1 when absent.  Reads the same tag the rest of the
+// pass keys the candidate off, so the Klass can be re-resolved wherever a
+// candidate's field layout is needed (step 6b store emission and the
+// reference-field gate) without threading the index through every caller.
+static int allocKlassPoolIndex(const llvm::Instruction *Anchor) {
+  if (const auto *Tag = Anchor->getMetadata("yuhu.new"))
+    if (Tag->getNumOperands() >= 2)
+      if (const auto *CAM = dyn_cast_or_null<ConstantAsMetadata>(Tag->getOperand(1)))
+        if (const auto *CI = dyn_cast<ConstantInt>(CAM->getValue()))
+          return (int)CI->getSExtValue();
+  return -1;
+}
+
+// Resolve the instance Klass behind a pool index (klass-mirror handle -> Klass*),
+// or nullptr when it cannot be resolved.  Callers lay no reference default store
+// in that case, so the reference-field gate must keep the conservative
+// read-without-write refusal.
+static Klass *resolveAllocKlass(int pool_idx, YuhuDebugInformationRecorder *recorder) {
+  if (pool_idx < 0 || recorder == nullptr)
+    return nullptr;
+  jobject Mirror = recorder->lookup_klass_mirror(pool_idx);
+  oop MirrorOop = (Mirror != nullptr) ? JNIHandles::resolve(Mirror) : nullptr;
+  Klass *K = (MirrorOop != nullptr) ? java_lang_Class::as_Klass(MirrorOop) : nullptr;
+  if (K == nullptr || !K->oop_is_instance())
+    return nullptr;
+  return K;
+}
 
 // The LLVM storage type Yuhu's builder uses for a given primitive field type.
 // Width must match what do_field_access lowers a getfield/putfield to (and what
@@ -1969,14 +2008,9 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
   //     Klass cannot be resolved we simply skip (defensive).
   {
     const unsigned FieldStart = oopHeaderSize();
-    YuhuPrimitiveFieldCollector Collector;
-    if (pool_idx >= 0 && recorder != nullptr) {
-      jobject Mirror = recorder->lookup_klass_mirror(pool_idx);
-      oop MirrorOop = (Mirror != nullptr) ? JNIHandles::resolve(Mirror) : nullptr;
-      Klass *K = (MirrorOop != nullptr) ? java_lang_Class::as_Klass(MirrorOop) : nullptr;
-      if (K != nullptr && K->oop_is_instance())
-        InstanceKlass::cast(K)->do_nonstatic_fields(&Collector);
-    }
+    YuhuFieldCollector Collector;
+    if (Klass *K = resolveAllocKlass(pool_idx, recorder))
+      InstanceKlass::cast(K)->do_nonstatic_fields(&Collector);
     // Insert immediately after the alloca so the defaults dominate every use.
     llvm::Instruction *InitBefore = Alloca->getNextNode();
     llvm::IRBuilder<> InitB(&Entry);
@@ -1984,20 +2018,44 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
       InitB.SetInsertPoint(InitBefore);
     else
       InitB.SetInsertPoint(&Entry, Entry.end());
-    for (const YuhuPrimitiveFieldCollector::Field &Fld : Collector.Fields) {
-      llvm::Type *Ty = primitiveLLVMType(Ctx, Fld.Type);
-      if (Ty == nullptr)
-        continue;
+    for (const YuhuFieldInfo &Fld : Collector.Fields) {
       uint64_t Off = (uint64_t)Fld.Offset;
+      // Pick the LLVM storage type so it matches exactly what do_field_access
+      // lowers this field's getfield/putfield to (YuhuContext::to_arrayType): a
+      // primitive's integer/float width, a compressed reference as i32, or a wide
+      // reference as a ptr addrspace(1).  A mismatch splits the SROA range and
+      // mis-types the step 8 mirror.
+      llvm::Type *Ty;
+      bool narrowStore = false;
+      if (Fld.IsReference) {
+        if (UseCompressedOops) {
+          Ty = llvm::Type::getInt32Ty(Ctx); // narrowOop; null compresses to the constant 0
+          narrowStore = true;
+        } else {
+          Ty = AS1;                        // wide oop field: a ptr addrspace(1) null
+        }
+      } else {
+        Ty = primitiveLLVMType(Ctx, Fld.Type);
+        if (Ty == nullptr)
+          continue; // unknown primitive (defensive)
+      }
       uint64_t Sz = F.getDataLayout().getTypeStoreSize(Ty);
       if (Off < FieldStart || Off + Sz > Size)
         continue; // outside the field body (defensive)
       if (YuhuTraceScalarReplacement) {
         errs() << "YuhuScalarStep6b: " << F.getName() << " idx=" << Idx
-               << " zero-init primitive field @" << Off << "\n";
+               << " zero-init " << (Fld.IsReference ? "reference" : "primitive")
+               << " field @" << Off << "\n";
       }
+      // A reference default needs no write / pre barrier: the stored value is
+      // null (nothing for a card table or SATB to note) and the object is fresh
+      // and confined.  The narrow_oop_store tag is what marks the i32 store as a
+      // reference mirror for step 8; a wide store is self-describing (pointer).
       llvm::Value *Addr = InitB.CreateConstGEP1_64(Int8Ty, Alloca, Off);
-      InitB.CreateStore(llvm::Constant::getNullValue(Ty), Addr);
+      llvm::StoreInst *SI =
+          InitB.CreateStore(llvm::Constant::getNullValue(Ty), Addr);
+      if (narrowStore)
+        YuhuNarrowOopInvariant::mark_store(SI);
     }
   }
   dump_stage("post_step6b");
@@ -2059,9 +2117,11 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
         auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I);
         if (!SI)
           continue;
+        if (YuhuTraceScalarReplacement) {
           errs() << "step8 SI -> ";
           SI->print(errs());
           errs() << "\n";
+        }
         uint64_t Off = 0;
         if (!constantOffsetFromAlloca(SI->getPointerOperand(), Alloca, Off))
           continue;
@@ -2472,16 +2532,17 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     bool primitiveOnly = !HasRefField;
     // M4: the reference-field gate.  A candidate with reference fields is scalarized only
     // once the transform can account for every one of them: nothing that mirrors a stack
-    // address (a self-referential store), no read of a field no write covers, no access
-    // whose offset it cannot name, and an erasable write barrier for the stores it is about
-    // to move onto the stack.  Any of those and the object keeps the M3 verdict, i.e. it
-    // stays heap-allocated because the collector can trace its fields.  There is no switch
-    // for this: YuhuScalarReplacement turns the transform on and the facts above decide per
-    // candidate, so a shape the mirroring cannot carry is refused instead of mis-compiled.
-    // What is still missing is the other half -- the mirrors are not yet enumerated into the
-    // deopt operand bundle nor claimed as Location::narrowoop homes (see the
-    // YuhuScalarReplacement description), so a deoptimization out of such a frame restores
-    // an undefined value for those fields.
+    // address (a self-referential store), no access whose offset it cannot name, and an
+    // erasable write barrier for the stores it is about to move onto the stack.  A read of
+    // a field no write in the method covers is no longer fatal: step 6b now lays a
+    // dominating default null store on every reference field the Klass declares (a narrow
+    // 0 under UseCompressedOops, a wide ptr addrspace(1) null otherwise), so such a read
+    // yields null instead of undef -- but only when the Klass resolves and names that
+    // offset, otherwise the veto stands.  Any unmet condition and the object keeps the M3
+    // verdict, i.e. it stays heap-allocated because the collector can trace its fields.
+    // There is no switch for this: YuhuScalarReplacement turns the transform on and the
+    // facts above decide per candidate, so a shape the mirroring cannot carry is refused
+    // instead of mis-compiled.
     BarrierPlan Plan;
     const bool RefCandidate = YuhuScalarReplacement && HasRefField &&
                               St == YuhuEscapeState::NoEscape && !HasVolatileField;
@@ -2490,15 +2551,41 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     bool refFieldsOk = false;
     const char *Refusal = nullptr;
     if (RefCandidate) {
+      // Retire the read-without-write veto only when step 6b will actually cover
+      // every read-without-write offset with a default null store, i.e. the Klass
+      // resolves and the offset is a declared reference field.  A read at an offset
+      // the layout does not name keeps the veto (defensive: no store => still undef).
+      bool ReadWithoutWriteStillFatal = Facts.ReadWithoutWrite;
+      if (Facts.ReadWithoutWrite) {
+        YuhuDebugInformationRecorder *R = YuhuDebugInformationRecorder::get();
+        if (Klass *K = resolveAllocKlass(allocKlassPoolIndex(&I), R)) {
+          YuhuFieldCollector Layout;
+          InstanceKlass::cast(K)->do_nonstatic_fields(&Layout);
+          DenseSet<int> InitRefs;
+          for (const YuhuFieldInfo &FI : Layout.Fields)
+            if (FI.IsReference)
+              InitRefs.insert(FI.Offset);
+          bool AllCovered = true;
+          for (int64_t Off : Facts.ReadRefOffsets)
+            if (!InitRefs.count((int)Off)) { AllCovered = false; break; }
+          if (AllCovered)
+            ReadWithoutWriteStillFatal = false;
+        }
+      }
+      // A candidate whose reference fields are only READ (never written) has no
+      // write-barrier region to erase, so the Plan checks must not veto it -- the
+      // default null store already carries every read.  The barrier-understanding
+      // checks apply only when the method actually writes a reference field.
+      const bool AnyRefWrite = !Facts.WrittenRefOffsets.empty();
       if (Facts.SelfRefStore)
         Refusal = "self-referential field store";
       else if (Facts.OffsetUnresolved)
         Refusal = "reference field at an unresolved offset";
-      else if (Facts.ReadWithoutWrite)
+      else if (ReadWithoutWriteStillFatal)
         Refusal = "reference field read but never written";
-      else if (Plan.Regions.empty())  // nothing tagged => nothing proved
+      else if (AnyRefWrite && Plan.Regions.empty())  // a reference write needs an erasable barrier
         Refusal = "reference store has no tagged write-barrier region";
-      else if (!Plan.Understood)
+      else if (AnyRefWrite && !Plan.Understood)
         Refusal = Plan.Why;
       else
         refFieldsOk = true;
@@ -2542,7 +2629,23 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
         errs() << "  (reference fields mirrored, scalar replacement applied, "
                << Plan.Claimed << " of " << Plan.Total
                << " write-barrier region(s) erased)";
+      else if (St == YuhuEscapeState::NoEscape && !primitiveOnly && LockedScalarCandidate)
+        // The reference-field facts already permit scalarization (refFieldsOk, so
+        // ScalarBase held); the ONLY thing keeping the object on the heap at this line
+        // is the confined lock, and the anchor is handed to the Phase C elision pass as
+        // a deferred ScalarCandidates entry.  It is scalarized there if the region proves
+        // safe -- the decision is pending, not negative, so this must NOT reuse the
+        // "not scalarized" refusal wording (the following YuhuLockElision line reports
+        // the actual elide-and-scalarize outcome).
+        errs() << "  (reference fields, confined lock -- scalarization pending elision, "
+               << Plan.Claimed << " of " << Plan.Total
+               << (Plan.Understood ? " write-barrier region(s) erasable"
+                                   : " write-barrier region(s), NOT erasable")
+               << ")";
       else if (St == YuhuEscapeState::NoEscape && !primitiveOnly) {
+        // Genuinely refused here: a fact vetoed the candidate, or SROA cannot promote it,
+        // and there is no deferred elision path.  Even so this is the classifier's verdict,
+        // not a runtime guarantee -- scalarReplace may still decline in a later step.
         errs() << "  (has reference field, not scalarized"
                << (HasRefFieldRead ? ", read as an object" : "");
         if (Refusal != nullptr)

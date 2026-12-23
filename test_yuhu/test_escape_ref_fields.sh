@@ -46,27 +46,30 @@
 # "... region(s) erased" on an accepted one, which is how the stamping's coverage is checked
 # here independently of whether a candidate is eventually scalarized.
 #
-# M4 step 2 adds the other refusal facts (RefFieldFacts): a self-referential store
-# (`h.f = h`), a reference field read at an offset no reference store in the method
-# writes, and an access whose offset is not a constant.  They are computed for every
-# candidate and, together with step 0's region verdict, decide whether a reference-field
-# object is scalarized -- there is deliberately no separate flag for it, because the only
-# thing a flag could turn off here is a shape the pass cannot account for, and the facts
-# already refuse those.  Scenario 5 is the arm where step 0 really mutates the IR.
-# What is still ahead of us is the mirroring itself (reference fields enumerated from the
-# klass layout into the deopt operand bundle, claimed as Location::narrowoop homes), so a
-# deoptimization out of a frame holding a mirrored reference field restores an undefined
-# value for it.  Scenario 6 runs +DeoptimizeALot anyway -- it is the arm that will show that
-# gap as a fixture value failure -- and says so in its own NOTE rather than hiding it.
+# M4 step 2 computed the other RefFieldFacts (a self-referential store `h.f = h`, a
+# reference field read at an offset no reference store writes, an access whose offset is
+# not a constant) for every candidate to decide, together with step 0's region verdict,
+# whether a reference-field object is scalarized.  Default-initialising reference fields
+# at scalar-object creation (step 6b) subsumes the never-written-READ half of that rule:
+# a read of an unwritten reference field now yields the mirrored null (exactly what a fresh
+# allocation holds) instead of undef, so the ReadWithoutWrite refusal is retired whenever
+# every read offset is a declared reference field, and those objects are scalarized.  The
+# self-referential store (SelfRefStore) and the non-constant offset (OffsetUnresolved) are
+# unaffected and still refuse.  Scenario 5 is the accepted arm (readOnlyRefField /
+# refReadPublishedToHeap now scalarize); scenario 4 keeps the refusal wording only because
+# +YuhuScalarReplacement is off, so nothing mutates and the read would still be undef.
 #
 # Representation-dependent detection of a bare null test: under UseCompressedOops
 # InstCombine folds `icmp eq (inttoptr %decoded), null` into `icmp eq i64 %decoded, 0`,
 # erasing the inttoptr that collectReferenceLoads peels back from, so a field whose only
-# use is a bare null test is not detected in the compressed arms (scenarios 4/5/6) but IS
-# in the uncompressed arm (scenario 7).  Both are accepted verdicts -- gated, not held:
-# refNullTestOnly's field is never written, so it holds the fresh-allocation null and the
-# `!= null` test resolves away, meaning primitive-only (compressed, scalar-replaced) and
-# refusal (uncompressed) are each sound because the reference never reaches an observable use.
+# use is a bare null test is not DETECTED as a reference read in the compressed arms
+# (scenarios 4/5/6) but IS in the uncompressed arm (scenario 7).  With the never-written
+# read now default-initialised rather than refused, BOTH arms scalarize refNullTestOnly --
+# the compressed arm grades it primitive-only (the read folded away, "primitive-only,
+# scalar-replaced"), the uncompressed arm grades it a reference field ("reference fields
+# mirrored, scalar replacement applied") -- so it is no longer refused anywhere.  Both are
+# sound: the field is never written, so it holds the fresh-allocation null and the `!= null`
+# test resolves to false either way.
 #
 # Scenarios
 #   1. Baseline: stock JVM, fixture self-consistent.
@@ -101,15 +104,19 @@
 #      where the reference-field gate decides.
 #        - primitiveOnlyControl: "scalar-replaced" trace, step dumps written, and
 #          an RS4GC dump with `alloca` and no fast_object / !yuhu.new.
-#        - readOnlyRefField / refReadPublishedToHeap / selfRefFieldStore: refused by a
-#          fact (named in the trace), NO step dumps, RS4GC keeps fast_object.
+#        - readOnlyRefField / refReadPublishedToHeap: accepted after default-init -- the
+#          never-written reference read is zero-initialised to null, scalarized and mirrored
+#          ("reference fields mirrored, scalar replacement applied, 0 of N ... erased").
+#        - selfRefFieldStore: still refused by the self-referential-store fact (named in the
+#          trace), NO step dumps, RS4GC keeps fast_object.
 #        - refStoredThenReadBack: accepted -- a post_step0 dump exists, the trace counts the
 #          erased regions, and its RS4GC IR holds neither a !yuhu.write_barrier node nor the
 #          allocation.  Every region-shape assertion is gated on the image actually stamping
 #          region ids (read off the IR), so a pre-M4 libjvm SKIPs instead of FAILing.
 #   6. Semantics under +DeoptimizeALot with all flags on.
-#   7. Same as 5 under -XX:-UseCompressedOops: exercises the other structural form
-#      of the detection (a `ptr addrspace(1)` field load, no decode site).
+#   7. Same as 5 under -XX:-UseCompressedOops: exercises the other structural form of the
+#      detection (a `ptr addrspace(1)` field load, no decode site).  All read methods still
+#      scalarize -- default-init retires the read refusal, so it is representation-independent.
 #
 # IR facts this script relies on (verified against live dumps):
 #   - Dumped function names carry a _t<timestamp>_<n> suffix, so method-name greps
@@ -214,16 +221,21 @@ READ_METHODS="readOnlyRefField refNullTestOnly refReadPublishedToHeap"
 REF_METHODS="$READ_METHODS refStoredThenReadBack selfRefFieldStore"
 # Compressed-oop arms (scenarios 4/5/6): the read rule fires on these two.  The bare null test
 # (refNullTestOnly) is folded away under compressed oops and graded primitive-only here, detected
-# and refused only in scenario 7 -- an accepted, gated outcome (see the top note).
+# only in scenario 7 -- an accepted, gated outcome (see the top note).
 CO_READ_METHODS="readOnlyRefField refReadPublishedToHeap"
 CO_FOLD_PRIMITIVE="refNullTestOnly"
-# Compressed-oop arms, split by what the reference-field gate ends up doing:
-#   REF_REFUSED_CO   -- a fact stops the transform (two never-written reads =>
-#                       RefFieldFacts::ReadWithoutWrite, the self-referential store =>
-#                       RefFieldFacts::SelfRefStore), so these keep their heap object;
-#   REF_MIRRORED_CO  -- every reference field is written before it is read and its barrier
-#                       region is erasable, so this one is scalarized and its barriers go.
-REF_REFUSED_CO="$CO_READ_METHODS selfRefFieldStore"
+# Compressed-oop arms, split by what the reference-field gate ends up doing (WITH
+# +YuhuScalarReplacement -- in the analysis-only scenario 4 everything is "not scalarized"):
+#   REF_REFUSED_CO      -- the self-referential store (SelfRefStore) stops the transform, so
+#                          this keeps its heap object;
+#   REF_READONLY_ACCEPTED -- a reference field READ but never written.  Default-initialised at
+#                          scalar-object creation (step 6b) and now scalarized: the read folds
+#                          to the mirrored null, so the old ReadWithoutWrite refusal is retired.
+#                          No internal reference-store barrier, so "0 of N ... erased".
+#   REF_MIRRORED_CO     -- a reference field written before it is read, barrier region
+#                          erasable; scalarized and its barriers go ("[1-9] of [1-9] erased").
+REF_REFUSED_CO="selfRefFieldStore"
+REF_READONLY_ACCEPTED="readOnlyRefField refReadPublishedToHeap"
 REF_MIRRORED_CO="refStoredThenReadBack"
 # Method refused by the volatile READ grading instead.
 VOL_METHOD=volatilePrimFieldRead
@@ -627,10 +639,12 @@ echo ""
 
 # ===========================================================================
 # Scenario 5: SCALAR-REPLACEMENT TEST (+YuhuScalarReplacement).  This is the arm where the
-# reference-field gate decides: the never-written reads and the self-referential store are
-# refused by a fact and keep their heap object, refStoredThenReadBack is accepted and loses
-# its write barriers, and refNullTestOnly is classified primitive-only (InstCombine folds its
-# `!= null` decode) and so is scalar-replaced -- an accepted, asserted outcome.
+# reference-field gate decides: the never-written reference READS are now default-initialised
+# and scalarized (readOnlyRefField / refReadPublishedToHeap, mirrored as null), the
+# self-referential store is refused by a fact and keeps its heap object, refStoredThenReadBack
+# is accepted and loses its write barriers, and refNullTestOnly is classified primitive-only
+# (InstCombine folds its `!= null` decode) and so is scalar-replaced -- an accepted, asserted
+# outcome.
 # ===========================================================================
 LOG5="$TMP_DIR/scenario5.log"
 IR5_DIR="$TMP_DIR/ir_scalar_on"
@@ -712,10 +726,11 @@ for m in $REF_REFUSED_CO $VOL_METHOD; do
     fi
 
     # The refusal has to be attributable, not incidental: "kept as a heap object" is only
-    # evidence for the gate if the trace says which fact decided it.
+    # evidence for the gate if the trace says which fact decided it.  The read-without-write
+    # methods no longer reach this loop -- they are default-initialised and accepted, asserted
+    # in the REF_READONLY_ACCEPTED arm below -- so only the self-referential store is named.
     case "$m" in
         selfRefFieldStore)  why="self-referential field store" ;;
-        readOnlyRefField|refReadPublishedToHeap) why="reference field read but never written" ;;
         *) why="" ;;
     esac
     if [ -n "$why" ]; then
@@ -745,6 +760,51 @@ for m in $REF_REFUSED_CO $VOL_METHOD; do
             echo "PASS: ${m}() RS4GC IR keeps the heap allocation (refused)"
         else
             echo "FAIL: ${m}() RS4GC IR has no fast_object -- allocation removed?"
+            overall_rc=1
+        fi
+    else
+        echo "SKIP: no RS4GC IR dump for ${m}() in the scalar arm"
+    fi
+done
+
+# Read-only reference fields: the shape the gate now ACCEPTS after default-init.  A
+# reference field read but never written is zero-initialised at scalar-object creation
+# (step 6b), so the read folds to the mirrored null and the object scalarizes -- no
+# ReadWithoutWrite refusal any more.  It has no internal reference-store barrier, so the
+# erase count is "0 of N", which is why this is a separate arm from REF_MIRRORED_CO.
+for m in $REF_READONLY_ACCEPTED; do
+    if grep -E "EscRefFieldTest::${m}[^ ]* +alloc size=.*-> NoEscape" "$LOG5" |
+           grep -qE "reference fields mirrored, scalar replacement applied"; then
+        echo "PASS: ${m}() scalarized (read-only reference field default-initialised to null)"
+    else
+        echo "FAIL: ${m}() not accepted despite the reference-field default-init:"
+        show_verdicts "$m" "$LOG5"
+        overall_rc=1
+    fi
+
+    steps="$(find "$IR5_DIR" -name "${m}__*yuhu_ir_scalar_*" 2>/dev/null | wc -l | tr -d ' ')"
+    if [ "${steps:-0}" -ge 1 ]; then
+        echo "PASS: ${m}() has scalar step dumps (transform ran)"
+    else
+        echo "FAIL: no ${m}() scalar step dumps"
+        overall_rc=1
+    fi
+
+    ro_any=0
+    ro_scalar=0
+    while IFS= read -r f; do
+        [ -z "$f" ] && continue
+        ro_any=1
+        if grep -q 'alloca ' "$f" && ! grep -q 'fast_object' "$f"; then
+            ro_scalar=1
+            break
+        fi
+    done < <(ls "$IR5_DIR"/${m}__tmp_yuhu_ir_RS4GC_*.ll 2>/dev/null)
+    if [ "$ro_any" -eq 1 ]; then
+        if [ "$ro_scalar" -eq 1 ]; then
+            echo "PASS: ${m}() RS4GC IR shows the scalarized shape (alloca, no fast_object)"
+        else
+            echo "FAIL: ${m}() RS4GC IR never shows the scalarized shape"
             overall_rc=1
         fi
     else
@@ -852,11 +912,13 @@ ir_clean
 rc=$?
 pass_fail "scalar replacement + DeoptimizeALot" "$LOG6" $rc || overall_rc=1
 
-# The verdicts must survive the deopt churn: the same refusals have to show up.
-for m in $CO_READ_METHODS; do
+# The gate's decision must survive the deopt churn: a read-only reference field is
+# default-initialised and scalarized (NOT refused) whether or not frames are being
+# deoptimised, so the same accepted wording has to show up here as in scenario 5.
+for m in $REF_READONLY_ACCEPTED; do
     if grep -E "EscRefFieldTest::${m}[^ ]* +alloc size=.*-> NoEscape" "$LOG6" |
-           grep -q "read as an object"; then
-        echo "PASS: ${m}() still refused by the read grading under DeoptimizeALot"
+           grep -qE "reference fields mirrored, scalar replacement applied"; then
+        echo "PASS: ${m}() still scalarized (default-initialised read-only reference field) under DeoptimizeALot"
     else
         echo "FAIL: ${m}() verdict changed under DeoptimizeALot:"
         show_verdicts "$m" "$LOG6"
@@ -884,15 +946,16 @@ else
     echo "PASS: refStoredThenReadBack() barrier ignored under DeoptimizeALot too"
 fi
 
-# This arm is the one that runs against the known hole: a mirrored reference field is not
-# enumerated into the deopt operand bundle nor claimed as a Location::narrowoop home yet, so
-# if the fixture's own value checks fail HERE and passed in scenario 5, the cause is that
-# deoptimization, not the classifier or the barrier erasure.  Say so instead of leaving a
-# bare FAIL behind.
+# Reference-field mirroring is now implemented end to end (Phase C.2): the mirror rides in
+# the deopt operand bundle, a non-constant home is claimed as a Location::narrowoop /
+# Location::oop GC root, and a never-rewritten field folds to a constant null that is
+# deliberately left unrooted.  If the fixture's value checks fail HERE and passed in
+# scenario 5, the suspect is that mirroring/relocation path, not the classifier or the
+# barrier erasure.
 if [ "$REGION_IDS_PRESENT" -eq 1 ] && ! grep -q "EscRefFieldTest: ALL OK" "$LOG6"; then
-    echo "NOTE: scenario 6 failed with the region stamp present -- check whether the"
-    echo "      restored mirror of a scalarized reference field is what the deopt bundle"
-    echo "      still does not carry (steps 3-5), before reading this as a new bug."
+    echo "NOTE: scenario 6 failed with the region stamp present -- check the reference-field"
+    echo "      deopt mirror (bundle capture, root claim, folded-constant skip) before reading"
+    echo "      this as a classifier or barrier-erasure regression."
 fi
 echo ""
 
@@ -917,12 +980,16 @@ pass_fail "scalar replacement, uncompressed oops" "$LOG7" $rc || overall_rc=1
 
 if [ "$rc" -eq 0 ]; then
     tier6_check "$CTRL" "$LOG7" "uncompressed oops"
+    # With the never-written reference read now default-initialised rather than refused,
+    # the gate accepts all three read methods even in the uncompressed (pointer-typed
+    # load) form -- and refNullTestOnly, detected as a reference here, takes the mirrored
+    # arm instead of the compressed arm's primitive-only fold.
     for m in $READ_METHODS; do
         if grep -E "EscRefFieldTest::${m}[^ ]* +alloc size=.*-> NoEscape" "$LOG7" |
-               grep -q "read as an object"; then
-            echo "PASS: ${m}() refused without compressed oops (pointer-typed load)"
+               grep -qE "reference fields mirrored, scalar replacement applied"; then
+            echo "PASS: ${m}() scalarized without compressed oops (default-init retires the read refusal)"
         else
-            echo "FAIL: ${m}() not refused without compressed oops:"
+            echo "FAIL: ${m}() not scalarized without compressed oops:"
             show_verdicts "$m" "$LOG7"
             overall_rc=1
         fi
