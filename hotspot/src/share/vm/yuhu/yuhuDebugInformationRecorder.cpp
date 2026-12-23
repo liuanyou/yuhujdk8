@@ -1140,7 +1140,7 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
             // see the M4.2 partition comment above for the LLVM source basis.
             // T_LONG/T_DOUBLE fields consume 2 field_values slots per the LP64
             // convention (ConstantIntValue(0) padding + Location).
-            auto objs = new GrowableArray<ScopeValue*>();
+            auto objs = new GrowableArray<ObjectValue*>();
 
             GrowableArray<GrowableArray<ScalarObjectValueHolder>> scalar_object_chain_list;
 
@@ -1153,86 +1153,122 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
             (void) inner_bundle;
 
             // Iterate from parent to child to check scalar objects
-            int obj_index = 0;
             for (int m = frame_holder_chain_list.length() - 1; m >= 0; --m) {
                 DeoptBundle* bundle = frame_holder_chain_list.at(m)->deopt_bundle;
                 GrowableArray<ScalarObjectValueHolder> scalar_object_holders;
                 if (bundle->scalar_objects != NULL) {
                     for (int soi = 0; soi < bundle->scalar_objects->length(); ++soi) {
                         ScalarObjectInfo* so = bundle->scalar_objects->at(soi);
-                        jobject klass_mirror = lookup_klass_mirror(so->pool_index);
-                        assert(klass_mirror != NULL, "Klass mirror should exist");
-                        ObjectValue* ov = new ObjectValue(obj_index++, new ConstantOopWriteValue(klass_mirror));
-                        // pure Object can be scalarized and have no fields ?
-                        if (this_bundle->mirror_fields != NULL) {
-                            int group_size = 0;
-                            for (int fi = 0; fi < this_bundle->mirror_fields->length(); ++fi) {
-                                MirrorFieldInfo* mf = this_bundle->mirror_fields->at(fi);
-                                if (mf->object_index != so->object_index) continue;
-                                ++group_size;
-                                assert(mf->bundle_pos == fi
-                                       && "mirror group index must equal its recorded bundle position",
-                                       "mirror_fields was reordered or partially attached");
-                                int loc_idx = mirror_start + mf->bundle_pos;
-                                assert(loc_idx >= 0 && loc_idx < stack_map_entry->locations->length()
-                                       && "mirror field has no stackmap Location",
-                                       "deopt section shorter than the recorded mirror groups");
-                                if (loc_idx < 0 || loc_idx >= stack_map_entry->locations->length()) break;
-                                StackMapLocation* sml = stack_map_entry->locations->at(loc_idx);
-                                uint8_t bt = mf->basic_type;
-                                // Determine Location::Type for this field.
-                                Location::Type loc_type = Location::normal;
-                                if (bt == T_LONG) loc_type = Location::lng;
-                                else if (bt == T_DOUBLE) loc_type = Location::dbl;
-                                else if (bt == T_OBJECT || bt == T_ARRAY) loc_type = Location::oop;
-                                else if (bt == T_NARROWOOP) loc_type = Location::narrowoop;
-                                // Build a Location from the StackMapLocation.
-                                // StackMapParser::LocationKind: Register=1, Direct=2, Indirect=3, Constant=4, ConstantIndex=5.
-                                if (sml->kind == static_cast<uint8_t>(StackMapParser::LocationKind::Register)) {
-                                    // Register
-                                    if (bt == T_LONG || bt == T_DOUBLE) {
-                                        ov->field_values()->append(new ConstantIntValue(0));
-                                    }
-                                    VMReg reg = VMRegImpl::as_VMReg(sml->reg_num << 1);
-                                    ov->field_values()->append(new LocationValue(Location::new_reg_loc(loc_type, reg)));
-                                } else if (sml->kind == static_cast<uint8_t>(StackMapParser::LocationKind::Direct) ||
-                                           sml->kind == static_cast<uint8_t>(StackMapParser::LocationKind::Indirect)) {
-                                    // Direct or Indirect — value at [sp + offset]
-                                    if (bt == T_LONG || bt == T_DOUBLE) {
-                                        ov->field_values()->append(new ConstantIntValue(0));
-                                    }
-                                    ov->field_values()->append(new LocationValue(Location::new_stk_loc(loc_type, sml->offset)));
-                                } else if (sml->kind == static_cast<uint8_t>(StackMapParser::LocationKind::Constant) ||
-                                           sml->kind == static_cast<uint8_t>(StackMapParser::LocationKind::ConstantIndex)) {
-                                    // Constant or ConstantIndex — value stored in sml->constant
-                                    if (bt == T_LONG) {
-                                        ov->field_values()->append(new ConstantIntValue(0));
-                                        ov->field_values()->append(new ConstantLongValue((jlong)sml->constant));
-                                    } else if (bt == T_DOUBLE) {
-                                        ov->field_values()->append(new ConstantIntValue(0));
-                                        double dval;
-                                        int64_t ival = (int64_t)sml->constant;
-                                        memcpy(&dval, &ival, sizeof(double));
-                                        ov->field_values()->append(new ConstantDoubleValue(dval));
-                                    } else {
-                                        ov->field_values()->append(new ConstantIntValue((jint)sml->constant));
-                                    }
-                                } else {
-                                    // Unknown kind — padding placeholder to maintain field count.
-                                    Location invalid_location;
-                                    ov->field_values()->append(new LocationValue(invalid_location));
-                                }
+                        ObjectValue* ov = NULL;
+                        // same object_index should resolve to the same ObjectValue*, see below they are the same object
+                        // in different local slot. If they resolve to different ObjectValue*, then deoptimization will reallocate
+                        // different heap object, and monitorexit won't find correct lock object in stack and throw
+                        // IllegalMonitorStateException
+                        //
+                        // result = {ScalarObjectInfo *} 0x158569d08
+                        // ResourceObj = {ResourceObj}
+                        // object_index = {int} 0
+                        // pool_index = {int} 0
+                        // slot_kind = {uint8_t} 0 '\0'
+                        // slot_index = {int} 1
+                        //
+                        // result = {ScalarObjectInfo *} 0x158569d38
+                        // ResourceObj = {ResourceObj}
+                        // object_index = {int} 0
+                        // pool_index = {int} 0
+                        // slot_kind = {uint8_t} 0 '\0'
+                        // slot_index = {int} 2
+                        for (int obj_i = 0; obj_i < objs->length(); ++obj_i) {
+                            if (objs->at(obj_i)->id() == so->object_index) {
+                                ov = objs->at(obj_i);
+                                break;
                             }
                         }
+                        if (ov == NULL) {
+                            jobject klass_mirror = lookup_klass_mirror(so->pool_index);
+                            assert(klass_mirror != NULL, "Klass mirror should exist");
+                            ov = new ObjectValue(so->object_index, new ConstantOopWriteValue(klass_mirror));
+                            // pure Object can be scalarized and have no fields ?
+                            if (this_bundle->mirror_fields != NULL) {
+                                int group_size = 0;
+                                for (int fi = 0; fi < this_bundle->mirror_fields->length(); ++fi) {
+                                    MirrorFieldInfo *mf = this_bundle->mirror_fields->at(fi);
+                                    if (mf->object_index != so->object_index) continue;
+                                    ++group_size;
+                                    assert(mf->bundle_pos == fi
+                                           && "mirror group index must equal its recorded bundle position",
+                                           "mirror_fields was reordered or partially attached");
+                                    int loc_idx = mirror_start + mf->bundle_pos;
+                                    assert(loc_idx >= 0 && loc_idx < stack_map_entry->locations->length()
+                                           && "mirror field has no stackmap Location",
+                                           "deopt section shorter than the recorded mirror groups");
+                                    if (loc_idx < 0 || loc_idx >= stack_map_entry->locations->length()) break;
+                                    StackMapLocation *sml = stack_map_entry->locations->at(loc_idx);
+                                    uint8_t bt = mf->basic_type;
+                                    // Determine Location::Type for this field.
+                                    Location::Type loc_type = Location::normal;
+                                    if (bt == T_LONG) loc_type = Location::lng;
+                                    else if (bt == T_DOUBLE) loc_type = Location::dbl;
+                                    else if (bt == T_OBJECT || bt == T_ARRAY) loc_type = Location::oop;
+                                    else if (bt == T_NARROWOOP) loc_type = Location::narrowoop;
+                                    // Build a Location from the StackMapLocation.
+                                    // StackMapParser::LocationKind: Register=1, Direct=2, Indirect=3, Constant=4, ConstantIndex=5.
+                                    if (sml->kind == static_cast<uint8_t>(StackMapParser::LocationKind::Register)) {
+                                        // Register
+                                        if (bt == T_LONG || bt == T_DOUBLE) {
+                                            ov->field_values()->append(new ConstantIntValue(0));
+                                        }
+                                        VMReg reg = VMRegImpl::as_VMReg(sml->reg_num << 1);
+                                        ov->field_values()->append(
+                                                new LocationValue(Location::new_reg_loc(loc_type, reg)));
+                                    } else if (
+                                            sml->kind == static_cast<uint8_t>(StackMapParser::LocationKind::Direct) ||
+                                            sml->kind == static_cast<uint8_t>(StackMapParser::LocationKind::Indirect)) {
+                                        // Direct or Indirect — value at [sp + offset]
+                                        if (bt == T_LONG || bt == T_DOUBLE) {
+                                            ov->field_values()->append(new ConstantIntValue(0));
+                                        }
+                                        ov->field_values()->append(
+                                                new LocationValue(Location::new_stk_loc(loc_type, sml->offset)));
+                                    } else if (
+                                            sml->kind == static_cast<uint8_t>(StackMapParser::LocationKind::Constant) ||
+                                            sml->kind ==
+                                            static_cast<uint8_t>(StackMapParser::LocationKind::ConstantIndex)) {
+                                        // Constant or ConstantIndex — value stored in sml->constant
+                                        if (bt == T_LONG) {
+                                            ov->field_values()->append(new ConstantIntValue(0));
+                                            ov->field_values()->append(new ConstantLongValue((jlong) sml->constant));
+                                        } else if (bt == T_DOUBLE) {
+                                            ov->field_values()->append(new ConstantIntValue(0));
+                                            double dval;
+                                            int64_t ival = (int64_t) sml->constant;
+                                            memcpy(&dval, &ival, sizeof(double));
+                                            ov->field_values()->append(new ConstantDoubleValue(dval));
+                                        } else {
+                                            ov->field_values()->append(new ConstantIntValue((jint) sml->constant));
+                                        }
+                                    } else {
+                                        // Unknown kind — padding placeholder to maintain field count.
+                                        Location invalid_location;
+                                        ov->field_values()->append(new LocationValue(invalid_location));
+                                    }
+                                }
+                            }
+                            objs->append(ov);
+                        }
 
-                        objs->append(ov);
                         scalar_object_holders.append(ScalarObjectValueHolder(so, ov));
                     }
                 }
                 // fill chain list
                 scalar_object_chain_list.insert_before(0, scalar_object_holders);
             }
-            real_recorder->dump_object_pool(objs);
+            // have to cast to ScopeValue* and set object pool
+            auto object_pool = new GrowableArray<ScopeValue*>();
+            for (int obj_i = 0; obj_i < objs->length(); ++obj_i) {
+                object_pool->append(objs->at(obj_i));
+            }
+            real_recorder->dump_object_pool(object_pool);
 
             // Iterate from parent to child to describe scope
             for (int m = frame_holder_chain_list.length() - 1; m >= 0; --m) {

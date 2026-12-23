@@ -28,6 +28,15 @@
 #include "utilities/globalDefinitions.hpp" // BasicType (T_INT/T_LONG/...) and sizeof(narrowKlass)
 #include "runtime/thread.hpp"     // Thread::current()->resource_area()
 #include "memory/resourceArea.hpp" // ResourceObj / ResourceMark
+// Step 6b default-init: enumerate the allocation's instance fields from its
+// Klass so each primitive field can be zero-initialised at scalar-object
+// creation.  Reuses the very same InstanceKlass::do_nonstatic_fields walk that
+// Deoptimization::reassign_fields runs at deopt time, so the mirrored field set
+// and its order agree with the runtime consumer by construction.
+#include "oops/instanceKlass.hpp"      // InstanceKlass, FieldClosure, do_nonstatic_fields
+#include "runtime/fieldDescriptor.hpp" // fieldDescriptor (offset, field_type)
+#include "classfile/javaClasses.hpp"   // java_lang_Class::as_Klass
+#include "runtime/jniHandles.hpp"      // JNIHandles::resolve (klass-mirror handle -> oop)
 
 // Raw LLVM headers stay after every HotSpot include (house rule documented in
 // yuhuInvariants.cpp), and they are additionally bracketed by an assert() push/pop, the
@@ -68,6 +77,7 @@
 #include <string>
 #include <system_error>
 #include <utility>
+#include <algorithm> // std::sort (step 8 mirror ordering)
 
 #pragma pop_macro("assert")
 
@@ -1451,6 +1461,50 @@ static bool readIntMetadataOp(const llvm::Instruction *I, const char *Tag,
   return false;
 }
 
+// Collects the non-static PRIMITIVE instance fields of a Klass.  Reference
+// fields (T_OBJECT / T_ARRAY) are deliberately skipped: their scalar-replacement
+// deopt mirror (Location kind + GC root claim + compressed-vs-wide encoding) is
+// unfinished, so this pass only lays down the primitive defaults and leaves the
+// reference handling on the existing refusal path for a follow-up.
+//
+// do_nonstatic_fields yields fields sorted by ascending offset (see the qsort in
+// instanceKlass.cpp) and the runtime FieldReassigner walks that same order,
+// consuming two ObjectValue slots per long/double.  Recording both the byte
+// offset and the JVM BasicType here is what lets step 8 mirror the field with a
+// width that agrees with that consumer.
+class YuhuPrimitiveFieldCollector : public FieldClosure {
+public:
+  struct Field {
+    int Offset;      // byte offset from the oop start (already past the header)
+    BasicType Type;
+  };
+  llvm::SmallVector<Field, 8> Fields;
+
+  void do_field(fieldDescriptor *fd) {
+    BasicType bt = fd->field_type();
+    if (bt == T_OBJECT || bt == T_ARRAY)
+      return; // reference field: deferred
+    Fields.push_back({fd->offset(), bt});
+  }
+};
+
+// The LLVM storage type Yuhu's builder uses for a given primitive field type.
+// Width must match what do_field_access lowers a getfield/putfield to (and what
+// step 8's basicTypeFromLLVMType maps back), otherwise SROA sees a split range.
+// T_BOOLEAN / T_BYTE both live in a byte, T_CHAR / T_SHORT in two bytes; the
+// byte-exact choice is irrelevant to reassign_fields (it re-reads by width).
+static llvm::Type *primitiveLLVMType(llvm::LLVMContext &Ctx, BasicType bt) {
+  switch (bt) {
+    case T_BOOLEAN: case T_BYTE:   return llvm::Type::getInt8Ty(Ctx);
+    case T_CHAR:    case T_SHORT:  return llvm::Type::getInt16Ty(Ctx);
+    case T_INT:                    return llvm::Type::getInt32Ty(Ctx);
+    case T_FLOAT:                  return llvm::Type::getFloatTy(Ctx);
+    case T_LONG:                   return llvm::Type::getInt64Ty(Ctx);
+    case T_DOUBLE:                 return llvm::Type::getDoubleTy(Ctx);
+    default:                       return nullptr; // reference / unknown
+  }
+}
+
 static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Function &F, unsigned Idx,
                           const SlotHandoff &Handoff, const BarrierPlan &Plan) {
   LLVMContext &Ctx = F.getContext();
@@ -1815,83 +1869,58 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
   }
   dump_stage("post_step6");
 
-  // 6b. Preserve Java's default value for primitive instance fields that this
-  //     compiled scope reads but never writes.  A heap object's body is zero-filled
-  //     by do_new's memset, which step 4 just erased, and step 4's "every live byte
-  //     is covered by an explicit store" premise only holds for fields the method
-  //     actually writes.  A getfield of a never-written primitive (e.g. `long b;`
-  //     read via `long acc = h.b;`) therefore has no reaching store, and the SROA
-  //     that runs after this pass collapses the alloca load to `undef`, seeding the
-  //     accumulator with garbage (the observed warm-syncCall +20).  This is the
-  //     primitive analogue of the reference-side rule that refuses a candidate on
-  //     Out_HasRefFieldRead, and of C2's PhaseMacroExpand::value_from_mem returning
-  //     zerocon for an unstored field.  Fold each such read to a typed zero
-  //     constant (Constant::getNullValue = 0 / 0.0 / false, the JVM allocation
-  //     default for that exact type); a non-zero field value always arrives through
-  //     a store, which SROA already forwards, so the never-written branch is the
-  //     only one needing help.  Flow-insensitive by design (a store anywhere marks
-  //     the field written), matching the ref-side facts.  Pointer (addrspace(1)) and
-  //     volatile loads are left untouched.  The deopt side needs nothing here: step
-  //     8 mirrors only written fields and realloc_objects recreates an unwritten one
-  //     zeroed.
+  // 6b. Give every primitive instance field of the scalar object a defined
+  //     default at creation, restoring what do_new's erased heap memset used to
+  //     provide.  A field the compiled scope never writes has no reaching store,
+  //     so the post-EA SROA collapses its alloca load to `undef` and the value
+  //     feeding the computation (and, through step 8, the deopt mirror) is garbage
+  //     -- the observed warm-syncCall +20 and the reassign_fields illegal-index
+  //     abort.  Rather than fold each such read to a constant (the previous
+  //     approach), emit a real store of the JVM type-zero into every primitive
+  //     field, placed right after the alloca so it dominates every read.  This:
+  //       * forwards the default to any read with no later store, and the real
+  //         putfield value to reads that follow one -- so a field written in only
+  //         one CFG branch is still correct on the unstored path (flow-sensitive,
+  //         unlike a read-site fold);
+  //       * gives step 8 a store to mirror, so the ObjectValue the deopt blob
+  //         rebuilds has an entry per primitive field, matching the
+  //         InstanceKlass::do_nonstatic_fields walk reassign_fields performs.
+  //     The field set and order come from the Klass layout (ascending offset) so
+  //     widths agree with that consumer.  Reference fields are skipped: their
+  //     deopt mirror (Location kind, GC root claim, compressed-vs-wide encoding)
+  //     is unfinished and stays on the existing refusal path.  If the mirror or
+  //     Klass cannot be resolved we simply skip (defensive).
   {
-    const llvm::DataLayout &FieldLayout = F.getDataLayout();
     const unsigned FieldStart = oopHeaderSize();
-    // Every byte range any store through the alloca writes, at or past the header.
-    llvm::SmallVector<std::pair<uint64_t, uint64_t>, 8> WrittenRanges;  // [off, off+size)
-    for (llvm::BasicBlock &BB : F) {
-      for (llvm::Instruction &I : BB) {
-        auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I);
-        if (SI == nullptr)
-          continue;
-        uint64_t Off = 0;
-        if (!constantOffsetFromAlloca(SI->getPointerOperand(), Alloca, Off))
-          continue;
-        if (Off < FieldStart)
-          continue;
-        uint64_t Sz = FieldLayout.getTypeStoreSize(SI->getValueOperand()->getType());
-        WrittenRanges.push_back({Off, Off + Sz});
-      }
+    YuhuPrimitiveFieldCollector Collector;
+    if (pool_idx >= 0 && recorder != nullptr) {
+      jobject Mirror = recorder->lookup_klass_mirror(pool_idx);
+      oop MirrorOop = (Mirror != nullptr) ? JNIHandles::resolve(Mirror) : nullptr;
+      Klass *K = (MirrorOop != nullptr) ? java_lang_Class::as_Klass(MirrorOop) : nullptr;
+      if (K != nullptr && K->oop_is_instance())
+        InstanceKlass::cast(K)->do_nonstatic_fields(&Collector);
     }
-    // Snapshot first: erasing a load can drop the GEP feeding it.
-    llvm::SmallVector<llvm::LoadInst *, 8> FoldLoads;
-    for (llvm::BasicBlock &BB : F) {
-      for (llvm::Instruction &I : BB) {
-        auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I);
-        if (LI == nullptr)
-          continue;
-        llvm::Type *LT = LI->getType();
-        if (!(LT->isIntegerTy() || LT->isFloatTy() || LT->isDoubleTy()))
-          continue;  // reference / narrowOop loads keep their existing handling
-        if (LI->isVolatile())
-          continue;  // SROA refuses volatile traffic; preserve semantics
-        uint64_t Off = 0;
-        if (!constantOffsetFromAlloca(LI->getPointerOperand(), Alloca, Off))
-          continue;
-        if (Off < FieldStart)
-          continue;
-        uint64_t End = Off + FieldLayout.getTypeStoreSize(LT);
-        bool Written = false;
-        for (const auto &R : WrittenRanges) {
-          if (Off < R.second && R.first < End) {  // byte-range overlap
-            Written = true;
-            break;
-          }
-        }
-        if (Written)
-          continue;  // SROA forwards the reaching store
-        FoldLoads.push_back(LI);
-      }
-    }
-    for (llvm::LoadInst *LI : FoldLoads) {
+    // Insert immediately after the alloca so the defaults dominate every use.
+    llvm::Instruction *InitBefore = Alloca->getNextNode();
+    llvm::IRBuilder<> InitB(&Entry);
+    if (InitBefore != nullptr)
+      InitB.SetInsertPoint(InitBefore);
+    else
+      InitB.SetInsertPoint(&Entry, Entry.end());
+    for (const YuhuPrimitiveFieldCollector::Field &Fld : Collector.Fields) {
+      llvm::Type *Ty = primitiveLLVMType(Ctx, Fld.Type);
+      if (Ty == nullptr)
+        continue;
+      uint64_t Off = (uint64_t)Fld.Offset;
+      uint64_t Sz = F.getDataLayout().getTypeStoreSize(Ty);
+      if (Off < FieldStart || Off + Sz > Size)
+        continue; // outside the field body (defensive)
       if (YuhuTraceScalarReplacement) {
-        uint64_t Off = 0;
-        (void)constantOffsetFromAlloca(LI->getPointerOperand(), Alloca, Off);
         errs() << "YuhuScalarStep6b: " << F.getName() << " idx=" << Idx
-               << " folded never-written primitive field @" << Off << " -> zero\n";
+               << " zero-init primitive field @" << Off << "\n";
       }
-      LI->replaceAllUsesWith(llvm::Constant::getNullValue(LI->getType()));
-      LI->eraseFromParent();
+      llvm::Value *Addr = InitB.CreateConstGEP1_64(Int8Ty, Alloca, Off);
+      InitB.CreateStore(llvm::Constant::getNullValue(Ty), Addr);
     }
   }
   dump_stage("post_step6b");
@@ -1974,6 +2003,15 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
         FieldList.push_back({Off, VT, BT});
       }
     }
+
+    // Order the mirror by ascending field offset to match the InstanceKlass::
+    // do_nonstatic_fields walk that Deoptimization::reassign_fields performs at
+    // deopt time: it reads ObjectValue::field_at(i) in that exact order and
+    // consumes two slots per long/double.  Store-scan order is program order,
+    // which need not agree, so without this the deopt path could restore a field
+    // into the wrong slot (the observed values would silently land misaligned).
+    std::sort(FieldList.begin(), FieldList.end(),
+              [](const FieldRecord &A, const FieldRecord &B) { return A.Offset < B.Offset; });
 
     if (!FieldList.empty()) {
       if (YuhuTraceScalarReplacement) {
