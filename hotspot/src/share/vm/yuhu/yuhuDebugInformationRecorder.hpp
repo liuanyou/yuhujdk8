@@ -21,6 +21,15 @@ enum class CallSiteType : uint8_t {
     vm_call = 2,
     java_call = 3,
     deopt_call = 4,
+    // unwind_call and leaf_call are the two root-free, non-publishing classes:
+    // the recorder skips add_safepoint/end_safepoint so neither has an OopMap or
+    // a reachable deopt handler at its return PC.  The escape classifier also
+    // treats them as transparent (YuhuEscapeAnalysis::isNonEscapingCallSite):
+    // a leaf helper only READS the oop (verify_oop_wrapper, Math / klass subtype
+    // check, card-mark barrier) and an unwind_call runs while the frame is being
+    // discarded, so neither can make a confined object observable.  INVARIANT:
+    // a helper that STORES the oop somewhere reachable must be registered as
+    // vm_call, not leaf_call -- vm_call keeps the conservative ArgEscape path.
     unwind_call = 5,
     leaf_call = 6,
     inlinee_call = 7

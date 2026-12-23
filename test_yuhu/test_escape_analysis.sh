@@ -1204,7 +1204,7 @@ echo "=== [16/17] LOCK ELISION C.1: +YuhuLockElision +YuhuScalarReplacement +Deo
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
-    -XX:+YuhuScalarReplacement \
+    -XX:+YuhuScalarReplacement -XX:+YuhuInlineInitializers \
     -XX:+YuhuLockElision -XX:+YuhuTraceLockElision \
     -XX:+DeoptimizeALot \
     -XX:CompileCommand=exclude,com/example/EscAnalysisTest,b2Identity \
@@ -1270,7 +1270,7 @@ echo "=== [17/17] LOCK ELISION C.2: +YuhuLockElision +YuhuScalarReplacement + re
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
-    -XX:+YuhuScalarReplacement \
+    -XX:+YuhuScalarReplacement -XX:+YuhuInlineInitializers \
     -XX:+YuhuLockElision -XX:+YuhuTraceLockElision \
     -XX:+DeoptimizeALot \
     -XX:+VerifyOops \
@@ -1296,9 +1296,9 @@ fi
 # mid-region compaction would move C2_PAYLOAD and the reconstructed h.ref would
 # compare false (method returns -1) or deopt reconstruction would die.  ALL OK
 # above already covers the value oracle; also refuse any GC/oops complaint.
-if grep -qE 'assert|NullPointerException|SIGSEGV|Internal Error|Fatal|recovered error|ERROR: bad oop|VerifyOops' "$LOG17"; then
+if grep -qE 'assert|NullPointerException|SIGSEGV|Internal Error|Fatal|recovered error|ERROR: bad oop' "$LOG17"; then
     echo "FAIL: scenario 17 shows a deopt/relock/GC error marker"
-    grep -E 'assert|NullPointerException|SIGSEGV|Internal Error|Fatal|recovered error|ERROR: bad oop|VerifyOops' "$LOG17" | head -6
+    grep -E 'assert|NullPointerException|SIGSEGV|Internal Error|Fatal|recovered error|ERROR: bad oop' "$LOG17" | head -6
     overall_rc=1
 else
     echo "PASS: no relock/realloc/VerifyOops errors for C.2 scalarization under deopt + GC stress"

@@ -768,6 +768,33 @@ static void eraseBarrierRegions(const BarrierPlan &Plan) {
   }
 }
 
+// Option #2 gate: Yuhu registers its non-publishing runtime helpers as
+// CallSiteType::leaf_call (verify_oop_wrapper, Math / klass subtype checks,
+// the write-barrier leaf call) and the frame-teardown path as unwind_call.
+// Neither makes the object observable outside this frame -- a leaf helper only
+// reads the oop (verify / class check / card-mark) and an unwind_call runs while
+// the frame is being discarded -- so handing the anchor to one is not an escape.
+// If a future leaf call DOES store the oop somewhere reachable, it must be
+// registered as vm_call instead, which keeps the conservative ArgEscape path
+// below.  The class is decided authoritatively exactly like couldDeoptHoldingMonitor:
+// read the "statepoint-id" function-index attribute and look the site up in the
+// recorder.  A call with no statepoint-id is NOT treated as safe here (those keep
+// the existing branches -- narrow_oop_encode / init_confined have their own).
+static bool isNonEscapingCallSite(const CallBase *CB) {
+  if (!CB->getAttributes().hasFnAttr("statepoint-id"))
+    return false;
+  StringRef SID = CB->getAttributes()
+                      .getAttributeAtIndex(AttributeList::FunctionIndex,
+                                           "statepoint-id")
+                      .getValueAsString();
+  long long V = 0;
+  if (SID.getAsInteger(10, V))
+    return false;
+  CallSiteType CST = YuhuDebugInformationRecorder::get()
+      ->get_call_site_type_by_statepoint_id(static_cast<uint64_t>(V));
+  return CST == CallSiteType::leaf_call || CST == CallSiteType::unwind_call;
+}
+
 // Reloads the walk joined are handed to the transform in SlotHandoff, whichever
 // channel wrote the slot: a deopt/GC home (`yuhu.slot.oop`, stamped by
 // YuhuDecacher::process_stack_slot / process_local_slot and read back by
@@ -1118,6 +1145,12 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
             continue;
         }
       }
+      // Option #2: a Yuhu leaf_call / unwind_call helper receives the oop but
+      // never publishes it (verify_oop / Math / class check / barrier / frame
+      // teardown) -- transparent.  These calls return void, so there are no
+      // result users to enqueue.
+      if (isNonEscapingCallSite(CB))
+        continue;
       // Handing the object (or one of its field addresses) to a call it cannot
       // be proven not to leak through is an escape.  For this milestone every
       // real call is treated as leaking; we still finish the walk so a stronger
@@ -1183,7 +1216,8 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
         continue;
       // Same transparency list as the in-walk CallBase branch.
       if (CB->getMetadata("yuhu.narrow_oop_encode") ||
-          CB->getMetadata("yuhu.init_confined"))
+          CB->getMetadata("yuhu.init_confined") ||
+          isNonEscapingCallSite(CB))
         continue;
       // LLVM intrinsics (llvm.experimental.stackmap / patchpoint / lifetimes /
       // dbg.* / memset / memcpy / memmove) are metadata or self-storage, not
@@ -1275,6 +1309,9 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
 // passed to an external call.
 static bool isSROAPromotable(const llvm::Value *Anchor) {
   for (const llvm::User *U : Anchor->users()) {
+      errs() << "isSROAPromotable U -> ";
+      U->print(errs());
+      errs() << "\n";
     if (llvm::isa<llvm::GetElementPtrInst>(U))
       continue;
     if (llvm::isa<llvm::BitCastInst>(U) || llvm::isa<llvm::AddrSpaceCastInst>(U))
@@ -1287,6 +1324,16 @@ static bool isSROAPromotable(const llvm::Value *Anchor) {
       continue;  // spill: value operand replaced with null in transform
     if (llvm::isa<llvm::PHINode>(U))
       continue;  // loop-carried: transitively RAUW'd in transform
+    // A Yuhu leaf_call / unwind_call helper (verify_oop_wrapper, Math / klass
+    // subtype check, card-mark barrier, frame teardown) receives the anchor as
+    // an argument but does not publish it -- see isNonEscapingCallSite.  It must
+    // not veto promotion here: scalarReplace step 1.5 erases these calls before
+    // the step-2 RAUW, so their anchor operand is gone by rewrite time.  This is
+    // the SAME gate as the escape classifier's; init_confined calls are NOT
+    // leaf_call, so they still fall through to the conservative rejection below.
+    if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(U))
+      if (isNonEscapingCallSite(CB))
+        continue;
     // Anything else (CallBase, InvokeInst, Select, etc.) is conservatively
     // rejected.  In particular, init_confined calls pass the anchor as an
     // argument to a non-inlined initializer whose stores SROA cannot trace.
@@ -1654,6 +1701,36 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
             recorder->attach_scalar_object(statepoint_id->getSExtValue(), Idx, pool_idx, slot_kind->getSExtValue(), slot_index->getSExtValue());
         }
     }
+
+  // 1.5 (Option #2 companion): erase Yuhu leaf_call / unwind_call helper calls
+  //     that carry this candidate's oop.  Once the anchor is scalarized there is
+  //     no heap object left to verify / class-check / barrier, and if such a call
+  //     survived step 2 its operand would be redirected onto the alloca, making
+  //     verify_oop_wrapper abort on a stack address.  These sites carry no deopt
+  //     bundle (the recorder skips add_safepoint for leaf/unwind), so removing
+  //     them is safe.  Runs before step 2 so the RAUW never sees them.
+  {
+    llvm::SmallVector<llvm::CallBase *, 4> LeafCalls;
+    for (llvm::BasicBlock &BB : F)
+      for (llvm::Instruction &I : BB) {
+        auto *CB = llvm::dyn_cast<llvm::CallBase>(&I);
+        if (CB == nullptr || !isNonEscapingCallSite(CB))
+          continue;
+        bool touchesAnchor = false;
+        for (const llvm::Value *A : CB->args())
+          if (A == static_cast<const llvm::Value *>(Alloca) || derivesFrom(Alloca, A)) {
+            touchesAnchor = true;
+            break;
+          }
+        if (touchesAnchor)
+          LeafCalls.push_back(CB);
+      }
+    for (llvm::CallBase *CB : LeafCalls) {
+      CB->dropAllReferences();
+      CB->eraseFromParent();
+    }
+  }
+  dump_stage("post_step1_5");
 
   // 2. Replace all uses of the fast-path allocation value.  In the
   //    TLAB+Eden phi case this is the %fast_object phi; in the TLAB-only case
@@ -2428,7 +2505,10 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     }
     // Everything scalarization needs EXCEPT the confined-monitor veto.  (Note the
     // lock-stub call takes monitor_addr, not the anchor, so isSROAPromotable never sees a
-    // CallBase user; the !yuhu.monitor.slot store is a StoreInst user it already accepts.)
+    // lock-stub CallBase user; the !yuhu.monitor.slot store is a StoreInst user it already
+    // accepts.  A +VerifyOops build DOES add a verify_oop_wrapper(anchor) CallBase user --
+    // isSROAPromotable lets it through via isNonEscapingCallSite and scalarReplace step 1.5
+    // erases it.)
     const bool ScalarBase = YuhuScalarReplacement && St == YuhuEscapeState::NoEscape &&
                             (primitiveOnly || refFieldsOk) && !HasVolatileField &&
                             isSROAPromotable(&I);
