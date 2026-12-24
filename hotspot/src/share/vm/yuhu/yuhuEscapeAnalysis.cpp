@@ -394,6 +394,18 @@ struct SlotHandoff {
   // gated off while this is set (erasing the lock is Phase B, folding it into
   // the clone is Phase C).
   bool LockedConfined = false;
+  // Lock elision Phase C.3a: the ids of THIS object's confined lock regions (the
+  // `!{i32 rid}` operand of each of its `yuhu.monitor.slot` stores, stamped together
+  // with its monitorenter in acquire_lock).  A method may hold several independent
+  // synchronized blocks over several distinct objects, and the frame reuses one
+  // BasicObjectLock slot per live monitor depth, so the slot index cannot name which
+  // region belongs to which anchor.  This list is the anchor's own region set: the
+  // elision pass erases exactly the stub calls whose enter carries one of these ids
+  // (and their slot-matched exits), instead of requiring the whole function to lock
+  // only this one object.  Two regions of the SAME object (a re-entrant / sequential
+  // double-lock) both appear here, which is what keeps the old single-object
+  // multi-block behaviour intact.
+  SmallVector<unsigned, 2> ConfinedLockRids;
   // The anchor plus every reload the walk joined, i.e. the whole alias class of the
   // object, handed out after the walk for step 0's region attribution
   // (analyzeBarrierRegions): a barrier of a store through a *reloaded* reference to
@@ -970,6 +982,18 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
             if (Mit != Slots.end() && !Mit->second.Loads.empty()) {
               Reason = "object held by a frame monitor slot";
               return YuhuEscapeState::GlobalEscape;
+            }
+            // Lock elision Phase C.3a: remember which lock region this store opened
+            // (the `!{i32 rid}` stamped on it together with its monitorenter in
+            // acquire_lock).  This is the anchor's own region set, handed to
+            // elideLocksForAnchor so it can select exactly this object's stub calls
+            // when a second object is locked elsewhere in the method.  A store with no
+            // rid operand (built before the tag carried an id) simply contributes
+            // nothing, and the elision pass declines to touch an unnamed region.
+            {
+              jint LockRid = 0;
+              if (readIntMetadataOp(SI, "yuhu.monitor.slot", 0, LockRid) && LockRid >= 0)
+                Out_Handoff.ConfinedLockRids.push_back((unsigned)LockRid);
             }
             continue;
           }
@@ -2247,9 +2271,19 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
 // correct lock object from the frame slot.
 //
 // Scope is deliberately narrow and conservative:
-//   * the whole method must lock ONLY this object (every !yuhu.monitor.slot store
-//     writes the anchor itself), so frame-slot reuse cannot make a foreign object's
-//     lock call look like ours;
+//   * only THIS object's own lock regions are touched, identified by the region ids
+//     collected from its `!yuhu.monitor.slot` stores (Rids): a monitorenter is ours if its
+//     `!yuhu.lock_enter` carries one of these ids, and a monitorexit is ours if its
+//     `yuhu.lock_exit` carries the SAME id (acquire_lock records the id per monitor depth
+//     in the YuhuState and release_lock mirrors it onto the exit, so a region's normal and
+//     exceptional exits are both attributed by rid -- never by slot, because Yuhu reuses
+//     one BasicObjectLock slot per depth and a sibling lockee's calls share it).  Exits are
+//     gathered by a function-wide rid scan, not by walking successors, since the exceptional
+//     exit block may have no in-IR predecessor here.  A *foreign* lock (an enter or exit
+//     whose id is not one of ours) reachable inside one of our regions is a nested-
+//     synchronized shape -> refuse (Phase C.3b, which needs a per-monitor list in the
+//     DeoptBundle); independent (disjoint) blocks over distinct objects carry distinct ids
+//     and never see each other's calls, which is the C.3a case;
 //   * there must be both an enter and an exit inside this compiled scope (the
 //     monitorenter/monitorexit are block-structured and share the BasicObjectLock);
 //   * every deopt-capable call reachable from an enter along a path that does not
@@ -2305,86 +2339,118 @@ static bool couldDeoptHoldingMonitor(const CallBase *CB, uint64_t *SidOut = null
   return true;
 }
 
-static bool elideLocksForAnchor(llvm::Instruction *Anchor, Function &F,
-                                const llvm::DataLayout &DL,
+static bool elideLocksForAnchor(Function &F,
+                                const SmallVectorImpl<unsigned> &Rids,
                                 unsigned *NumMarkedSafepoints = nullptr,
                                 SmallVectorImpl<uint64_t> *MarkedSids = nullptr) {
-  // (1) Every monitor-slot store in the function must lock exactly this object.
-  bool anyMonitorStore = false;
-  for (llvm::Instruction &I : instructions(F)) {
-    const auto *SI = dyn_cast<StoreInst>(&I);
-    if (SI == nullptr || !SI->getMetadata("yuhu.monitor.slot"))
-      continue;
-    anyMonitorStore = true;
-    if (SI->getValueOperand() != Anchor)
-      return false;  // a second locked object: attribution is ambiguous (B.2)
-  }
-  if (!anyMonitorStore)
-    return false;  // Phase A flagged it, but no named monitor slot is present
+  // (1) This object's regions are exactly those named by Rids, collected from its
+  //     monitor-slot stores in classifyAllocation.  Both the monitorenter stub call and
+  //     every matching monitorexit (the normal one AND the exceptional one, which lives in
+  //     a different, same-slot-reused handler block) carry the SAME region id -- minted by
+  //     acquire_lock and mirrored onto the exit by release_lock through the YuhuState depth
+  //     array.  So a region's calls are attributed purely by rid, and the exits are found by
+  //     a function-wide scan -- NOT by walking successors -- because the javac exceptional
+  //     monitorexit block can have no in-IR predecessor at this stage yet must still be
+  //     erased.  Dropping the old whole-function "every monitor slot writes this anchor"
+  //     veto is what makes an independent second lockee elidable (Phase C.3a).
+  if (Rids.empty())
+    return false;  // Phase A flagged it, but no named monitor region is present
 
-  // (2) Collect the lock calls; require a balanced enter + exit in this scope.
-  SmallVector<CallBase *, 4> Locks;
-  bool AnyEnter = false, AnyExit = false;
+  DenseSet<unsigned> RidSet(Rids.begin(), Rids.end());
+  auto tagRid = [](const llvm::Instruction *I, const char *Tag) -> int {
+    jint R = -1;
+    if (readIntMetadataOp(I, Tag, 0, R) && R >= 0)
+      return (int)R;
+    return -1;  // a call stamped before the region id existed -> unattributable
+  };
+
+  SmallPtrSet<CallBase *, 8> Enters;
+  SmallPtrSet<CallBase *, 8> Exits;
   for (llvm::Instruction &I : instructions(F)) {
     auto *CB = dyn_cast<CallBase>(&I);
     if (CB == nullptr)
       continue;
     if (CB->getMetadata("yuhu.lock_enter")) {
-      Locks.push_back(CB);
-      AnyEnter = true;
+      int R = tagRid(CB, "yuhu.lock_enter");
+      if (R >= 0 && RidSet.count((unsigned)R))
+        Enters.insert(CB);
     } else if (CB->getMetadata("yuhu.lock_exit")) {
-      Locks.push_back(CB);
-      AnyExit = true;
+      int R = tagRid(CB, "yuhu.lock_exit");
+      if (R >= 0 && RidSet.count((unsigned)R))
+        Exits.insert(CB);
     }
   }
-  if (!AnyEnter || !AnyExit)
-    return false;  // enter/exit not both in this compiled scope
+  if (Enters.empty() || Exits.empty())
+    return false;  // no monitorenter/monitorexit pair carries this object's region ids
 
-  // (3) Region walk: collect every deopt-capable safepoint reachable while the monitor
-  //     is held.  Phase B.1 refused elision when any was found; Phase B.2 elides the
-  //     lock anyway and records each such safepoint's statepoint id so step (5) can
-  //     mark its DeoptBundle eliminated -> the recorder emits MonitorValue(eliminated=true)
-  //     and relock_objects re-acquires the erased monitor at deopt time.
-  //     Forward walk from each enter, stopping at a block that carries one of our
-  //     exit calls (past it the lock is released).  Over-approximating the region
-  //     is safe: a false-positive mark only makes a bundle re-acquire a lock that was
-  //     never really held by a contended object (NoEscape), which slow_enter satisfies.
-  DenseSet<CallBase *> LockSet(Locks.begin(), Locks.end());
-  SmallVector<const BasicBlock *, 8> Work;
-  for (CallBase *CB : Locks)
-    if (CB->getMetadata("yuhu.lock_enter"))
-      Work.push_back(CB->getParent());
-  SmallPtrSet<const BasicBlock *, 16> Visited;
+  // (2)+(3) Region walk, for HAZARD detection only (exits are already collected above).
+  //     Forward from each enter along real successors, stopping where one of OUR exits sits
+  //     (past it the lock is released).  Each region has a UNIQUE rid, so anything but this
+  //     enter's rid reached inside its span -- another object's lock, OR another synchronized
+  //     region nested in this one (same or different object) -- means a nested shape whose
+  //     multiple live monitors the single lock_object_index DeoptBundle cannot describe ->
+  //     refuse (C.3b).  Disjoint blocks never trip this: a sibling region's calls carry a
+  //     different rid and lie past our exit, unreached.  Collect every deopt-capable safepoint
+  //     in the held span for B.2 / C.2 marking.
   SmallVector<uint64_t, 8> MarkStatepointIds;
-  while (!Work.empty()) {
-    const BasicBlock *BB = Work.pop_back_val();
-    if (!Visited.insert(BB).second)
-      continue;
-    bool EndsHere = false;
-    for (const llvm::Instruction &I : *BB) {
-      auto *CB = dyn_cast<CallBase>(&I);
-      if (CB == nullptr)
+  DenseSet<uint64_t> MarkedSeen;
+  for (CallBase *E : Enters) {
+    const int Er = tagRid(E, "yuhu.lock_enter");  // >= 0 and in RidSet by construction
+    BasicBlock *StartBB = E->getParent();
+    SmallVector<BasicBlock *, 8> Work;
+    SmallPtrSet<const BasicBlock *, 16> Visited;
+    Work.push_back(StartBB);
+    bool ReachedExit = false;
+    while (!Work.empty()) {
+      BasicBlock *BB = Work.pop_back_val();
+      if (!Visited.insert(BB).second)
         continue;
-      if (LockSet.count(CB)) {
-        if (CB->getMetadata("yuhu.lock_exit"))
-          EndsHere = true;
-        continue;  // our own lock calls are what we are removing, not a hazard
+      bool EndsHere = false;
+      // The region begins AT this enter: instructions before it in the enter's own block
+      // (loop bookkeeping, or a sibling region that fully precedes us on the same slot) are
+      // not under this monitor, so skip them.  Any other block in the region is inside it.
+      bool Started = (BB != StartBB);
+      for (llvm::Instruction &I : *BB) {
+        if (&I == E)
+          Started = true;
+        if (!Started)
+          continue;
+        auto *CB = dyn_cast<CallBase>(&I);
+        if (CB == nullptr)
+          continue;
+        if (CB->getMetadata("yuhu.lock_enter")) {
+          if (tagRid(CB, "yuhu.lock_enter") == Er)
+            continue;  // this enter itself (or a back-edge re-reaching it)
+          return false;  // a lock acquired inside this region: nested (C.3b)
+        }
+        if (CB->getMetadata("yuhu.lock_exit")) {
+          if (tagRid(CB, "yuhu.lock_exit") == Er) {
+            ReachedExit = true;
+            EndsHere = true;
+            break;  // our own release: stop here; a sibling enter later in this block is outside us
+          }
+          return false;  // another region's monitor released inside ours: nested (C.3b)
+        }
+        uint64_t Sid = 0;
+        if (couldDeoptHoldingMonitor(CB, &Sid) && MarkedSeen.insert(Sid).second)
+          MarkStatepointIds.push_back(Sid);  // B.2: this bundle must report the lock eliminated
       }
-      uint64_t Sid = 0;
-      if (couldDeoptHoldingMonitor(CB, &Sid))
-        MarkStatepointIds.push_back(Sid);  // B.2: this bundle must report the lock eliminated
+      if (EndsHere)
+        continue;  // stop expanding at the release
+      for (BasicBlock *Succ : successors(BB))
+        Work.push_back(Succ);
     }
-    if (EndsHere)
-      continue;  // stop expanding at the exit
-    for (const BasicBlock *Succ : successors(BB))
-      Work.push_back(Succ);
+    if (!ReachedExit)
+      return false;  // this enter's release is not in the compiled scope -> leave it held
   }
 
-  // (4) Erase every attributed lock call.  Each returns
-  //     void and has no users, so removal is a straight eraseFromParent; the
-  //     surrounding pending-exception loads/branches stay as inert polls and
-  //     RS4GC never sees a statepoint for a call that is gone.
-  for (CallBase *CB : Locks)
+  // (4) Erase this object's attributed lock calls only -- the enters and exits matched by
+  //     rid above (every region exit, including the CFG-unreachable exceptional one).
+  //     A sibling lockee's calls carry different rids and stay.  Each returns void and has
+  //     no users, so removal is a straight eraseFromParent.
+  for (CallBase *CB : Enters)
+    CB->eraseFromParent();
+  for (CallBase *CB : Exits)
     CB->eraseFromParent();
 
   // (5) Phase B.2: mark each surviving in-region deopt bundle eliminated, so its
@@ -2413,14 +2479,15 @@ static bool elideLocksForAnchor(llvm::Instruction *Anchor, Function &F,
 // With the stub calls gone nothing reads the slot, its pointer operands become dead and
 // ADCE collects them, and the object becomes a plain NoEscape candidate that
 // scalarReplace can turn into an alloca -- the full lock-elision + scalarization win.
-// The guard in elideLocksForAnchor (every monitor slot stores the anchor) means a single
-// locked object per function, so erasing all !yuhu.monitor.slot stores is exactly this
-// candidate's.
-static void eraseMonitorSlotStores(Function &F) {
+// Phase C.3a scoped this to the anchor: a method may lock several distinct objects, so
+// only the stores that write THIS candidate (value == Anchor, the same predicate
+// classifyAllocation used to collect its region ids) are erased; a sibling lockee's
+// BasicObjectLock store survives for its own elision turn in the driver loop below.
+static void eraseMonitorSlotStores(Function &F, llvm::Instruction *Anchor) {
   SmallVector<llvm::StoreInst *, 4> Stores;
   for (llvm::Instruction &I : instructions(F))
     if (auto *SI = dyn_cast<llvm::StoreInst>(&I))
-      if (SI->getMetadata("yuhu.monitor.slot"))
+      if (SI->getMetadata("yuhu.monitor.slot") && SI->getValueOperand() == Anchor)
         Stores.push_back(SI);
   for (llvm::StoreInst *SI : Stores)
     SI->eraseFromParent();
@@ -2471,7 +2538,7 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   // object is not otherwise scalarizable).  elideLocksForAnchor erases the stub calls
   // for every entry; entries with a reserved index are ALSO scalarized when the region
   // turns out safepoint-free (Phase C.1).
-  struct LockCand { Instruction *Anchor; int ScalarIdx; };
+  struct LockCand { Instruction *Anchor; int ScalarIdx; SmallVector<unsigned, 2> Rids; };
   SmallVector<LockCand, 4> LockCandidates;
 
   // Map of every frame-slot load/store in this (post-inlining) function, so the
@@ -2678,7 +2745,7 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     // when the region turns out safepoint-free; the rest stay heap-allocated (B.1/B.2).
     if (YuhuLockElision && St == YuhuEscapeState::NoEscape && Handoff.LockedConfined) {
       const int SIdx = Defer ? (int)ScalarCandidates.size() - 1 : -1;
-      LockCandidates.push_back({&I, SIdx});
+      LockCandidates.push_back({&I, SIdx, Handoff.ConfinedLockRids});
     }
   }
 
@@ -2751,14 +2818,14 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   for (LockCand &LC : LockCandidates) {
     unsigned NumMarked = 0;
     SmallVector<uint64_t, 8> MarkedSids;
-    const bool Elided = elideLocksForAnchor(LC.Anchor, F, F.getDataLayout(), &NumMarked, &MarkedSids);
+    const bool Elided = elideLocksForAnchor(F, LC.Rids, &NumMarked, &MarkedSids);
     bool ConfirmedScalar = false;
     bool ConfirmedScalarMarked = false;
     if (Elided && LC.ScalarIdx >= 0 &&
         !ScalarCandidates[LC.ScalarIdx].OopSlotHasDifferentAllocas &&
         !ScalarCandidates[LC.ScalarIdx].SharedBarrierRegion) {
       if (NumMarked == 0) {
-        eraseMonitorSlotStores(F);
+        eraseMonitorSlotStores(F, LC.Anchor);
         ScalarCandidates[LC.ScalarIdx].DeferToElision = false;
         ConfirmedScalar = true;
       } else {
@@ -2786,7 +2853,7 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
         if (AllMarkedHaveLockee) {
           for (uint64_t Sid : MarkedSids)
             Rec->record_scalar_lock_owner(Sid, LC.ScalarIdx);
-          eraseMonitorSlotStores(F);
+          eraseMonitorSlotStores(F, LC.Anchor);
           ScalarCandidates[LC.ScalarIdx].DeferToElision = false;
           ConfirmedScalarMarked = true;
         }
@@ -2795,7 +2862,7 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     if (YuhuTraceLockElision) {
       errs() << "YuhuLockElision: " << F.getName() << "  ";
       if (!Elided)
-        errs() << "retained the lock (attribution ambiguous: a second monitor or unbalanced scope)";
+        errs() << "retained the lock (nested/foreign monitor inside the region, or unbalanced scope)";
       else if (ConfirmedScalar)
         errs() << "elided a confined monitor lock and scalarized the object (safepoint-free region: Phase C.1)";
       else if (ConfirmedScalarMarked)

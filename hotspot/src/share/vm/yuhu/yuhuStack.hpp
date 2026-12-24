@@ -54,7 +54,7 @@ class YuhuStack : public YuhuCompileInvariants {
 
  protected:
   YuhuStack(const YuhuCompileInvariants* parent)
-    : YuhuCompileInvariants(parent) {}
+    : YuhuCompileInvariants(parent), _monitor_rids(NULL) {}
 
  protected:
   void initialize(llvm::Value* method, YuhuInlineNodeOrMethod* inline_node_or_method, bool is_inlinee = false);
@@ -130,6 +130,14 @@ class YuhuStack : public YuhuCompileInvariants {
   int _method_slot_offset;
   int _locals_slots_offset;
 
+  // Lock elision Phase C.3a: lock-region id currently live at each physical
+  // monitor depth. Mirrors the BasicObjectLock slots themselves: minted at
+  // monitorenter, read back at the matching monitorexit (which may sit in a
+  // different top-level block), and overwritten when a later synchronized
+  // block reuses the same depth. Lives on the per-compile frame so it spans
+  // blocks, unlike the per-block YuhuState.
+  int* _monitor_rids;
+
  public:
   int stack_slots_offset() const {
     return _stack_slots_offset;
@@ -190,6 +198,16 @@ class YuhuStack : public YuhuCompileInvariants {
       monitor_header_offset(index),
       YuhuType::intptr_type(),
       "displaced_header_addr");
+  }
+
+  int monitor_rid(int index) const {
+    assert(index >= 0 && index < max_monitors(), "invalid monitor index");
+    return _monitor_rids != NULL ? _monitor_rids[index] : -1;
+  }
+  void set_monitor_rid(int index, int rid) {
+    assert(index >= 0 && index < max_monitors(), "invalid monitor index");
+    if (_monitor_rids != NULL)
+      _monitor_rids[index] = rid;
   }
 
   // PC slot address (reused as return slot for non-void methods)

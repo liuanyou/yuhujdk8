@@ -3071,6 +3071,33 @@ void YuhuTopLevelBlock::acquire_lock(Value *lockee, int exception_action) {
   Value *monitor_addr        = stack()->monitor_addr(monitor);
   Value *monitor_object_addr = stack()->monitor_object_addr(monitor);
 
+  // Lock elision Phase C.3a: mint a unique id for THIS lock region (one monitorenter
+  // plus its matching monitorexit(s)).  A method may lock several distinct objects --
+  // two independent `synchronized` blocks being the common shape -- and the frame
+  // reuses one BasicObjectLock slot per live monitor depth, so the slot index cannot
+  // tell a second lockee's calls apart from this one's (nor two sequential locks on the
+  // SAME object apart).  Escape analysis needs a per-region key to attribute each
+  // stub-call pair and slot store to the right anchor without the old whole-function
+  // "every monitor slot must store this one object" veto.  Same module-wide counter
+  // discipline as do_new's alloc_id / next_barrier_region_id: AlwaysInliner merges
+  // inlinee blocks into the caller, so a per-block counter would hand two regions the
+  // same id.  The id is stamped on the monitor-slot store AND the monitorenter call at
+  // this one emit site (so enter<->object is bound for free) and recorded for this
+  // monitor depth in the YuhuState, so every matching monitorexit -- the normal one and
+  // the exceptional one emitted in the same-block-reuse handler -- re-reads the SAME id
+  // from the depth and stamps it back, tying all of a region's calls to its enter inside
+  // elideLocksForAnchor.
+  static volatile jint lock_region_seq = 0;
+  const jint lock_rid = YuhuEscapeAnalysis ? Atomic::add(1, &lock_region_seq) : 0;
+  // llvm::-qualified: HotSpot declares its own global ::Metadata (codeBlob.hpp).
+  llvm::MDNode *lock_tag = NULL;
+  if (YuhuEscapeAnalysis) {
+    SmallVector<llvm::Metadata *, 1> rid_ops;
+    rid_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
+      llvm::Type::getInt32Ty(builder()->getContext()), lock_rid)));
+    lock_tag = llvm::MDNode::get(builder()->getContext(), rid_ops);
+  }
+
   // Store the object into the BasicObjectLock slot so the runtime's
   // YuhuRuntime::monitorenter can read it back via lock->obj().
   //
@@ -3083,11 +3110,20 @@ void YuhuTopLevelBlock::acquire_lock(Value *lockee, int exception_action) {
   // records the slot, lets its runtime-call post-pass grade the candidate
   // (ArgEscape -- the stub may observe the oop but cannot publish it), and refuses
   // outright in scalarReplace's tripwire assert if a locked object ever reached the
-  // nullification step.
+  // nullification step.  Its `!{i32 rid}` operand names the lock region (see above),
+  // which is how classifyAllocation records which regions belong to this anchor.
   llvm::StoreInst* mon_store = builder()->CreateStore(lockee, monitor_object_addr);
-  mon_store->setMetadata("yuhu.monitor.slot",
-                         MDNode::get(builder()->getContext(), SmallVector<llvm::Metadata *, 0>()));
+  mon_store->setMetadata("yuhu.monitor.slot", lock_tag != NULL
+                         ? lock_tag
+                         : MDNode::get(builder()->getContext(), SmallVector<llvm::Metadata *, 0>()));
   set_num_monitors(monitor + 1);
+  // Phase C.3a: remember this region's id for its depth on the per-compile frame
+  // (YuhuStack), parallel to the physical BasicObjectLock slot, so the matching
+  // release_lock -- possibly emitted in a different, exception-handler or post-branch
+  // block over the same slot -- can stamp the same id onto the monitorexit.  A later
+  // sequential synchronized block reusing this depth overwrites it, exactly like the
+  // lockee stored in the slot itself.
+  stack()->set_monitor_rid(monitor, lock_rid);
 
   // Always go through the runtime stub; no inline fast path here.
   //
@@ -3095,13 +3131,15 @@ void YuhuTopLevelBlock::acquire_lock(Value *lockee, int exception_action) {
   // can tell this frame-slot-reaching runtime call apart from a generic
   // deopt/publish helper.  The pass grades the lock channel on its own (it
   // observes the oop but cannot publish it), so a lock-only demotion no longer
-  // has to force ArgEscape.  Removing the call is Phase B, folding it into a
-  // scalar clone is Phase C -- neither happens yet.
+  // has to force ArgEscape.  Phase C.3a: the tag now carries the same region id as
+  // the slot store above, so the elision pass can select this object's own lock
+  // calls even when a second object is locked elsewhere in the method.
   llvm::CallInst* mon_enter = call_vm(
     builder()->monitorenter(), monitor_addr,
     exception_action | EAM_MONITOR_FUDGE);
-  mon_enter->setMetadata("yuhu.lock_enter",
-                         MDNode::get(builder()->getContext(), SmallVector<llvm::Metadata *, 0>()));
+  mon_enter->setMetadata("yuhu.lock_enter", lock_tag != NULL
+                         ? lock_tag
+                         : MDNode::get(builder()->getContext(), SmallVector<llvm::Metadata *, 0>()));
 }
 
 void YuhuTopLevelBlock::release_lock(int exception_action) {
@@ -3114,8 +3152,23 @@ void YuhuTopLevelBlock::release_lock(int exception_action) {
   // The object slot is now dead -- decrement before the call so the
   // exception action's monitor-fudge bookkeeping stays consistent.
   set_num_monitors(monitor);
-  // Lock elision Phase A: mirror of the enter tag (see acquire_lock).
+  // Lock elision Phase C.3a: stamp the exit with the region id its monitorenter recorded
+  // for this depth (acquire_lock), so escape analysis can attribute this monitorexit to
+  // that enter even though Yuhu reuses one BasicObjectLock slot per monitor depth and the
+  // exit may be emitted in a different block.  The id lives on the per-compile YuhuStack
+  // (not the per-block YuhuState, which is rebuilt from ciTypeFlow and would lose it).
+  // `monitor` is the depth being released, so its slot entry still holds the pairing id.
+  const int lock_rid = stack()->monitor_rid(monitor);
+  llvm::MDNode *exit_tag = NULL;
+  if (YuhuEscapeAnalysis && lock_rid >= 0) {
+    SmallVector<llvm::Metadata *, 1> rid_ops;
+    rid_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
+      llvm::Type::getInt32Ty(builder()->getContext()), lock_rid)));
+    exit_tag = llvm::MDNode::get(builder()->getContext(), rid_ops);
+  }
+  // Always go through the runtime stub; no inline fast path here.
   llvm::CallInst* mon_exit = call_vm(builder()->monitorexit(), monitor_addr, exception_action);
-  mon_exit->setMetadata("yuhu.lock_exit",
-                        MDNode::get(builder()->getContext(), SmallVector<llvm::Metadata *, 0>()));
+  mon_exit->setMetadata("yuhu.lock_exit", exit_tag != NULL
+                         ? exit_tag
+                         : MDNode::get(builder()->getContext(), SmallVector<llvm::Metadata *, 0>()));
 }

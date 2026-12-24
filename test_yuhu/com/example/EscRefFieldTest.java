@@ -81,6 +81,22 @@ package com.example;
  *                            RS4GC.  The store-side grading cannot see it either
  *                            -- nothing writes the field here -- so the trace
  *                            must read "(volatile field, not SROA-promotable)".
+ *   twoIndependentSyncBlocks -> NoEscape (confined monitor).  TWO disjoint
+ *                            synchronized blocks, each locking its own ref-field
+ *                            holder.  With lock elision OFF they stay "has
+ *                            reference field, not scalarized"; under
+ *                            +YuhuLockElision (scenario 8) Phase C.3a attributes
+ *                            each lockee's own stub calls by its per-region id, so
+ *                            BOTH monitors are eliminated and BOTH objects are
+ *                            scalar-replaced (each region is safepoint-free ->
+ *                            C.1).  The semantic invariant (identical result under
+ *                            the elision + deopt config) is what scenario 8 checks.
+ *   nestedSyncBlocks         -> same NoEscape/verdict shape, but the rare NESTED
+ *                            form (synchronized (h1) { synchronized (h2) { ... } }).
+ *                            C.3a elides the inner holder (clean region) but keeps
+ *                            the OUTER lock: the outer region contains a foreign
+ *                            monitor, whose eliminated-owner-per-safepoint needs the
+ *                            C.3b per-monitor DeoptBundle list (not yet built).
  *
  * Fixture constraints that keep the verdicts meaningful:
  *   - Every holder is a plain (non-finalizable) class with a default ctor, so
@@ -521,6 +537,159 @@ public class EscRefFieldTest {
         return acc;
     }
 
+    /**
+     * (7) Two independent (disjoint) synchronized blocks, each locking its OWN
+     * reference-field holder -- the common "two separate locks in one method"
+     * shape.  A single such lockee is scalarized under +YuhuLockElision (Phase
+     * C.1, the region here is call/poll-free).  Phase C.3a lifted the old
+     * "bail on a second distinct lockee" limit by stamping each lock region with
+     * a unique id, so BOTH holders are now elided AND scalar-replaced: each
+     * anchor's own monitorenter/monitorexit stub calls and BasicObjectLock slot
+     * store are removed independently, and neither sees the other's region.
+     * This is the shape we want to confirm we are good with: the result must be
+     * bit-identical to the allocation-free oracle with the flags off, with
+     * +YuhuLockElision +YuhuScalarReplacement on, and under DeoptimizeALot.  The
+     * oracle is the invariant; scenario 8 also asserts the C.3a elision+scalarize
+     * line actually fired for this method.
+     */
+    static class SyncRefHolder { int a; Object ref; }
+
+    static long twoIndependentSyncBlocks(int N) {
+        SyncRefHolder h1 = new SyncRefHolder();
+        SyncRefHolder h2 = new SyncRefHolder();
+        h1.a = N ^ HBASE;
+        h2.a = (N ^ HBASE) + 1;
+        h1.ref = PAYLOAD;
+        h2.ref = PAYLOAD;
+        synchronized (h1) {
+            int k1 = (h1.ref == PAYLOAD) ? 1 : 0;   // always 1; reads the ref field in-region
+            h1.a = h1.a * 3 + k1;
+        }
+        synchronized (h2) {
+            int k2 = (h2.ref == PAYLOAD) ? 1 : 0;   // always 1
+            h2.a = h2.a * 5 + k2;
+        }
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ h1.a) + h2.a;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + h1.a + h2.a;
+    }
+
+    static long twoIndependentSyncBlocksOracle(int N) {
+        int ha1 = N ^ HBASE;
+        int ha2 = (N ^ HBASE) + 1;
+        ha1 = ha1 * 3 + 1;                 // k1 == 1
+        ha2 = ha2 * 5 + 1;                 // k2 == 1
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ ha1) + ha2;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + ha1 + ha2;
+    }
+
+    /**
+     * (8) Nested synchronized blocks -- the rare "one lock inside another"
+     * shape (`synchronized (h1) { synchronized (h2) { ... } }`).  Phase C.3a
+     * attributes locks by region id, which handles DISJOINT blocks but not the
+     * nesting hazard: the OUTER holder h1's region contains h2's monitor, so
+     * eliding h1 would leave a safepoint live under two eliminated owners, which
+     * the current single-lock-object_index DeoptBundle cannot describe -> h1 is
+     * deliberately kept (retained-lock line).  The INNER holder h2, whose region
+     * is clean, is still elided + scalarized.  Cheap to add alongside (7) and
+     * pins the same correctness invariant for the nested shape; lifting the outer
+     * veto is Phase C.3b (a per-monitor owner list).
+     */
+    static long nestedSyncBlocks(int N) {
+        SyncRefHolder h1 = new SyncRefHolder();
+        SyncRefHolder h2 = new SyncRefHolder();
+        h1.a = N ^ HBASE;
+        h2.a = (N ^ HBASE) + 2;
+        h1.ref = PAYLOAD;
+        h2.ref = PAYLOAD;
+        synchronized (h1) {
+            synchronized (h2) {
+                int k1 = (h1.ref == PAYLOAD) ? 1 : 0;   // always 1
+                int k2 = (h2.ref == PAYLOAD) ? 1 : 0;   // always 1
+                h1.a = h1.a * 3 + k1;
+                h2.a = h2.a * 7 + k2;
+            }
+        }
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ h1.a) + h2.a;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + h1.a + h2.a;
+    }
+
+    static long nestedSyncBlocksOracle(int N) {
+        int ha1 = N ^ HBASE;
+        int ha2 = (N ^ HBASE) + 2;
+        ha1 = ha1 * 3 + 1;                 // k1 == 1
+        ha2 = ha2 * 7 + 1;                 // k2 == 1
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ ha1) + ha2;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + ha1 + ha2;
+    }
+
     static long check(String tag, long got, long want) {
         if (got != want) {
             System.out.println("FAIL: " + tag + ": got " + got + " want " + want);
@@ -548,6 +717,10 @@ public class EscRefFieldTest {
                   selfRefFieldStoreOracle(warmN));
             check("warm-volatile", volatilePrimFieldRead(warmN),
                   volatilePrimFieldReadOracle(warmN));
+            check("warm-twoSync", twoIndependentSyncBlocks(warmN),
+                  twoIndependentSyncBlocksOracle(warmN));
+            check("warm-nestedSync", nestedSyncBlocks(warmN),
+                  nestedSyncBlocksOracle(warmN));
         }
 
         final int bigN = 100_000;
@@ -566,6 +739,10 @@ public class EscRefFieldTest {
                   selfRefFieldStoreOracle(bigN));
             check("big-volatile", volatilePrimFieldRead(bigN),
                   volatilePrimFieldReadOracle(bigN));
+            check("big-twoSync", twoIndependentSyncBlocks(bigN),
+                  twoIndependentSyncBlocksOracle(bigN));
+            check("big-nestedSync", nestedSyncBlocks(bigN),
+                  nestedSyncBlocksOracle(bigN));
         }
 
         // The publication fixture must have run through the compiled arm, and

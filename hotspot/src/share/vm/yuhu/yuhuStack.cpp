@@ -61,6 +61,17 @@ void YuhuStack::initialize(Value* method, YuhuInlineNodeOrMethod* inline_node_or
   // This matches SharkFrame::header_words = 6 and yuhu_frame_header_words
   int header_words  = YUHU_FRAME_HEADER_WORDS;
   int monitor_words = max_monitors()*frame::interpreter_frame_monitor_size();
+
+  // Lock elision Phase C.3a: side array parallel to the physical monitor slots.
+  // Seeded to -1 (no region open) so a monitorexit that finds no matching
+  // monitorenter id falls back to an untagged exit rather than a bogus id.
+  if (max_monitors() > 0) {
+    _monitor_rids = NEW_RESOURCE_ARRAY(int, max_monitors());
+    for (int i = 0; i < max_monitors(); i++)
+      _monitor_rids[i] = -1;
+  } else {
+    _monitor_rids = NULL;
+  }
   int stack_words   = max_stack();
   int frame_words   = header_words + monitor_words + stack_words;
 

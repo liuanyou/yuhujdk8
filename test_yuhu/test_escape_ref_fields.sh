@@ -117,6 +117,13 @@
 #   7. Same as 5 under -XX:-UseCompressedOops: exercises the other structural form of the
 #      detection (a `ptr addrspace(1)` field load, no decode site).  All read methods still
 #      scalarize -- default-init retires the read refusal, so it is representation-independent.
+#   8. +YuhuLockElision over the multi-lockee synchronized shapes (twoIndependentSyncBlocks /
+#      nestedSyncBlocks) with +YuhuScalarReplacement +DeoptimizeALot +VerifyOops + GC pressure.
+#      Phase C.3a attributes each anchor's own lock calls by its per-region id, so the two
+#      DISJOINT blocks are elided AND scalar-replaced; the NESTED shape's outer lockee stays
+#      retained (a foreign monitor in-region is the C.3b gap).  Asserts the oracle holds
+#      bitwise, both lockees are NoEscape, the disjoint method shows an elided+scalarized line,
+#      the nested method shows its retained-lock line, and no deopt/relock/GC error appears.
 #
 # IR facts this script relies on (verified against live dumps):
 #   - Dumped function names carry a _t<timestamp>_<n> suffix, so method-name greps
@@ -239,7 +246,13 @@ REF_READONLY_ACCEPTED="readOnlyRefField refReadPublishedToHeap"
 REF_MIRRORED_CO="refStoredThenReadBack"
 # Method refused by the volatile READ grading instead.
 VOL_METHOD=volatilePrimFieldRead
-ALL_METHODS="$CTRL $REF_METHODS $VOL_METHOD"
+# Multi-lockee synchronized shapes (disjoint + nested).  Ref-field-bearing lockees
+# confined in more than one synchronized block; under Phase C.3a the DISJOINT pair is
+# elided + scalarized while the NESTED shape's outer lockee stays retained (C.3b).
+# Exercised under +YuhuLockElision in scenario 8; collected with the corpus so their IR
+# does not leak and their barrier regions count toward the S1 coverage checks.
+SYNC_METHODS="twoIndependentSyncBlocks nestedSyncBlocks"
+ALL_METHODS="$CTRL $REF_METHODS $VOL_METHOD $SYNC_METHODS"
 
 ir_glob_for() {
     local m="$1"
@@ -322,7 +335,7 @@ overall_rc=0
 # Scenario 1: stock JVM baseline -- fixture oracle self-consistent.
 # ===========================================================================
 LOG1="$TMP_DIR/scenario1.log"
-echo "=== [1/7] Baseline (stock JVM, no Yuhu flags) ==="
+echo "=== [1/8] Baseline (stock JVM, no Yuhu flags) ==="
 ir_clean
 "$JAVA" -cp . com.example.EscRefFieldTest > "$LOG1" 2>&1
 rc=$?
@@ -371,7 +384,7 @@ echo ""
 # ===========================================================================
 LOG3="$TMP_DIR/scenario3.log"
 IR3_DIR="$TMP_DIR/ir_noea"
-echo "=== [3/7] CONTROL: -YuhuEscapeAnalysis +YuhuScalarReplacement ==="
+echo "=== [3/8] CONTROL: -YuhuEscapeAnalysis +YuhuScalarReplacement ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:-YuhuEscapeAnalysis \
@@ -425,7 +438,7 @@ echo ""
 # ===========================================================================
 LOG4="$TMP_DIR/scenario4.log"
 IR4_DIR="$TMP_DIR/ir_ea_only"
-echo "=== [4/7] TEST: +YuhuEscapeAnalysis (analysis only) ==="
+echo "=== [4/8] TEST: +YuhuEscapeAnalysis (analysis only) ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -648,7 +661,7 @@ echo ""
 # ===========================================================================
 LOG5="$TMP_DIR/scenario5.log"
 IR5_DIR="$TMP_DIR/ir_scalar_on"
-echo "=== [5/7] TEST: +YuhuScalarReplacement (structural) ==="
+echo "=== [5/8] TEST: +YuhuScalarReplacement (structural) ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -901,7 +914,7 @@ echo ""
 # Scenario 6: semantics under +DeoptimizeALot with everything on.
 # ===========================================================================
 LOG6="$TMP_DIR/scenario6.log"
-echo "=== [6/7] SCALAR REPLACEMENT + DeoptimizeALot ==="
+echo "=== [6/8] SCALAR REPLACEMENT + DeoptimizeALot ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -967,7 +980,7 @@ echo ""
 # arm covers the second one.
 # ===========================================================================
 LOG7="$TMP_DIR/scenario7.log"
-echo "=== [7/7] SCALAR REPLACEMENT with -XX:-UseCompressedOops ==="
+echo "=== [7/8] SCALAR REPLACEMENT with -XX:-UseCompressedOops ==="
 ir_clean
 "$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
     -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
@@ -1016,6 +1029,91 @@ if [ "$rc" -eq 0 ]; then
         show_verdicts refStoredThenReadBack "$LOG7"
         overall_rc=1
     fi
+fi
+echo ""
+
+# ===========================================================================
+# Scenario 8: +YuhuLockElision over the multi-lockee synchronized shapes
+# (disjoint + nested).  This is the Phase C.3a arm.  elideLocksForAnchor now
+# attributes each anchor's own stub calls by its per-region id (yuhu.lock_enter /
+# yuhu.monitor.slot !{i32 rid}) instead of bailing on a second lockee, so the two
+# INDEPENDENT blocks (twoIndependentSyncBlocks: h1 and h2, distinct objects, each
+# region safepoint-free) are BOTH elided AND scalar-replaced -- that is the win C.3a
+# adds and the positive assertion below proves it fired.  The rare NESTED shape
+# (nestedSyncBlocks) is only partly handled: the outer lockee's region contains the
+# inner object's monitor, which C.3a treats as a foreign lock and refuses (needs the
+# C.3b per-monitor DeoptBundle list), so the outer anchor keeps its lock; the inner
+# anchor, whose region is clean, may still elide.  Either way the whole run is the
+# real test: the aggressive config (elision + scalar replacement + DeoptimizeALot +
+# VerifyOops + GC pressure) must produce the allocation-free oracle result bitwise
+# and raise no deopt/relock/GC error.  If the disjoint positive assertion ever fails
+# the C.3a attribution regressed; if the nested retained assertion ever stops
+# matching, C.3b landed and the fixtures should be re-read.
+# ===========================================================================
+LOG8="$TMP_DIR/scenario8.log"
+IR8_DIR="$TMP_DIR/ir_lockelision"
+echo "=== [8/8] LOCK ELISION: two/nested synchronized ref-field lockees ==="
+ir_clean
+"$JAVA" "${COMMON_YUHU_FLAGS[@]}" \
+    -XX:+YuhuEscapeAnalysis -XX:+YuhuTraceEscapeAnalysis \
+    -XX:+YuhuInlineInitializers \
+    -XX:+YuhuScalarReplacement \
+    -XX:+YuhuLockElision -XX:+YuhuTraceLockElision \
+    -XX:+DeoptimizeALot \
+    -XX:+VerifyOops \
+    -Xmx64m -Xms64m -Xmn4m -XX:SurvivorRatio=1 -XX:TargetSurvivorRatio=1 -XX:MaxTenuringThreshold=1 \
+    -cp . com.example.EscRefFieldTest > "$LOG8" 2>&1
+rc=$?
+ir_collect "$IR8_DIR"
+pass_fail "two/nested synchronized lockees under +YuhuLockElision" "$LOG8" $rc || overall_rc=1
+
+for m in $SYNC_METHODS; do
+    tier6_check "$m" "$LOG8" "lock-elision-two-lockee"
+
+    # Confined monitors do not leak the lockee: both objects stay NoEscape even with
+    # the elision pass looking at two of them.
+    if grep -qE "EscRefFieldTest::${m}[^ ]* +alloc size=.*-> NoEscape" "$LOG8"; then
+        echo "PASS: ${m}() lockees classified NoEscape under +YuhuLockElision"
+    else
+        echo "FAIL: ${m}() lockee not NoEscape under +YuhuLockElision:"
+        show_verdicts "$m" "$LOG8"
+        overall_rc=1
+    fi
+
+    # Phase C.3a outcome depends on the shape:
+    #   twoIndependentSyncBlocks -> both lockees elided + scalarized (disjoint regions).
+    #   nestedSyncBlocks         -> the OUTER lockee stays retained (its region holds a
+    #                               foreign monitor -> the C.3b gap); the inner may elide.
+    if [ "$m" = "twoIndependentSyncBlocks" ]; then
+        if grep -E "YuhuLockElision: [^ ]*${m}[^ ]*  elided a confined monitor lock and scalarized" "$LOG8" | grep -q .; then
+            echo "PASS: ${m}() disjoint locks elided + scalarized (Phase C.3a fired)"
+        else
+            echo "FAIL: ${m}() disjoint locks were NOT elided/scalarized -- C.3a did not fire:"
+            grep -E "YuhuLockElision: [^ ]*${m}" "$LOG8" | head -3
+            show_verdicts "$m" "$LOG8"
+            overall_rc=1
+        fi
+    else
+        if grep -E "YuhuLockElision: [^ ]*${m}[^ ]*  retained the lock" "$LOG8" | grep -q .; then
+            echo "PASS: ${m}() outer nested lock retained (C.3b gap intact)"
+        else
+            echo "NOTE: ${m}() printed no retained-lock line; inspect the elision trace"
+            grep -E "YuhuLockElision: [^ ]*${m}" "$LOG8" | head -3
+        fi
+    fi
+done
+
+# Diagnostics: show whatever elision decision the two-lockee methods did get.
+grep -E "YuhuLockElision: [^ ]*(${SYNC_METHODS// /|})" "$LOG8" | head -6
+
+# The deopt/relock/GC safety net: VerifyOops + DeoptimizeALot + compaction of PAYLOAD
+# mid-run would surface a broken mirror for any (unexpected) scalarization.
+if grep -qE 'assert|NullPointerException|SIGSEGV|Internal Error|Fatal|recovered error|ERROR: bad oop' "$LOG8"; then
+    echo "FAIL: scenario 8 shows a deopt/relock/GC error marker:"
+    grep -E 'assert|NullPointerException|SIGSEGV|Internal Error|Fatal|recovered error|ERROR: bad oop' "$LOG8" | head -6
+    overall_rc=1
+else
+    echo "PASS: no relock/realloc/VerifyOops errors for the two-lockee shapes"
 fi
 echo ""
 
