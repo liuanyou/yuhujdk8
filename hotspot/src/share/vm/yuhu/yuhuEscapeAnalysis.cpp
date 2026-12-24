@@ -2275,14 +2275,18 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
 //     collected from its `!yuhu.monitor.slot` stores (Rids): a monitorenter is ours if its
 //     `!yuhu.lock_enter` carries one of these ids, and a monitorexit is ours if its
 //     `yuhu.lock_exit` carries the SAME id (acquire_lock records the id per monitor depth
-//     in the YuhuState and release_lock mirrors it onto the exit, so a region's normal and
+//     in the per-compile YuhuStack and release_lock mirrors it onto the exit, so a region's
+//     normal and
 //     exceptional exits are both attributed by rid -- never by slot, because Yuhu reuses
 //     one BasicObjectLock slot per depth and a sibling lockee's calls share it).  Exits are
 //     gathered by a function-wide rid scan, not by walking successors, since the exceptional
 //     exit block may have no in-IR predecessor here.  A *foreign* lock (an enter or exit
 //     whose id is not one of ours) reachable inside one of our regions is a nested-
-//     synchronized shape -> refuse (Phase C.3b, which needs a per-monitor list in the
-//     DeoptBundle); independent (disjoint) blocks over distinct objects carry distinct ids
+//     synchronized shape.  Phase C.3b Tier 1 elides THROUGH it (skips the sibling's calls,
+//     which that region's own pass erases) only when no deopt-capable safepoint survives in
+//     our span -- an entirely call-free nested region; a nested region WITH a surviving
+//     safepoint needs a per-monitor owner list in the DeoptBundle (Tier 2) -> refuse.  Independent
+//     (disjoint) blocks over distinct objects carry distinct ids
 //     and never see each other's calls, which is the C.3a case;
 //   * there must be both an enter and an exit inside this compiled scope (the
 //     monitorenter/monitorexit are block-structured and share the BasicObjectLock);
@@ -2385,15 +2389,18 @@ static bool elideLocksForAnchor(Function &F,
 
   // (2)+(3) Region walk, for HAZARD detection only (exits are already collected above).
   //     Forward from each enter along real successors, stopping where one of OUR exits sits
-  //     (past it the lock is released).  Each region has a UNIQUE rid, so anything but this
-  //     enter's rid reached inside its span -- another object's lock, OR another synchronized
-  //     region nested in this one (same or different object) -- means a nested shape whose
-  //     multiple live monitors the single lock_object_index DeoptBundle cannot describe ->
-  //     refuse (C.3b).  Disjoint blocks never trip this: a sibling region's calls carry a
-  //     different rid and lie past our exit, unreached.  Collect every deopt-capable safepoint
+  //     (past it the lock is released).  A foreign rid reached inside our span is a NESTED
+  //     sibling region (another object's lock, or another synchronized block nested in this
+  //     one).  Phase C.3b Tier 1 skips such a sibling -- its own enter/exit stay for that
+  //     region's elision pass -- and only elides through it when the whole outer region is
+  //     safepoint-free; a surviving deopt-capable safepoint would need TWO eliminated owners
+  //     in one bundle, which the single lock_object_index cannot describe -> refused after the
+  //     walk.  Disjoint blocks never trip this: a sibling region's calls carry a different rid
+  //     and lie past our exit, unreached.  Collect every deopt-capable safepoint
   //     in the held span for B.2 / C.2 marking.
   SmallVector<uint64_t, 8> MarkStatepointIds;
   DenseSet<uint64_t> MarkedSeen;
+  bool sawForeignMonitor = false;  // Phase C.3b Tier 1: a sibling region nested inside ours
   for (CallBase *E : Enters) {
     const int Er = tagRid(E, "yuhu.lock_enter");  // >= 0 and in RidSet by construction
     BasicBlock *StartBB = E->getParent();
@@ -2421,7 +2428,12 @@ static bool elideLocksForAnchor(Function &F,
         if (CB->getMetadata("yuhu.lock_enter")) {
           if (tagRid(CB, "yuhu.lock_enter") == Er)
             continue;  // this enter itself (or a back-edge re-reaching it)
-          return false;  // a lock acquired inside this region: nested (C.3b)
+          // A foreign lock acquired inside our span: a nested sibling.  Skip it -- its own
+          // enter/exit remain for that region's elision pass.  Safe to elide through only when
+          // no surviving safepoint is reached while nested (checked after the walk); otherwise
+          // this is the C.3b Tier 2 shape (a bundle would carry two eliminated owners).
+          sawForeignMonitor = true;
+          continue;
         }
         if (CB->getMetadata("yuhu.lock_exit")) {
           if (tagRid(CB, "yuhu.lock_exit") == Er) {
@@ -2429,7 +2441,9 @@ static bool elideLocksForAnchor(Function &F,
             EndsHere = true;
             break;  // our own release: stop here; a sibling enter later in this block is outside us
           }
-          return false;  // another region's monitor released inside ours: nested (C.3b)
+          // A sibling region's release nested inside ours (its enter was skipped above).
+          sawForeignMonitor = true;
+          continue;
         }
         uint64_t Sid = 0;
         if (couldDeoptHoldingMonitor(CB, &Sid) && MarkedSeen.insert(Sid).second)
@@ -2443,6 +2457,17 @@ static bool elideLocksForAnchor(Function &F,
     if (!ReachedExit)
       return false;  // this enter's release is not in the compiled scope -> leave it held
   }
+
+  // Phase C.3b Tier 1: an entirely call-free nested region (a sibling lock fully inside one
+  // of our regions, no deopt-capable safepoint in our span) is safe to elide THROUGH -- no
+  // surviving bundle claims either monitor, and the sibling's own pass erases its calls.
+  // If any safepoint survived while we (and the nested monitor) held it, that bundle would
+  // need to describe TWO eliminated owners at once, which the single lock_object_index cannot
+  // -> refuse and leave the whole region retained.  Lifting this is Tier 2 (per-monitor owner
+  // list in the DeoptBundle).  Disjoint blocks never set sawForeignMonitor, so C.3a is
+  // unaffected.
+  if (sawForeignMonitor && !MarkStatepointIds.empty())
+    return false;
 
   // (4) Erase this object's attributed lock calls only -- the enters and exits matched by
   //     rid above (every region exit, including the CFG-unreachable exceptional one).
