@@ -3092,9 +3092,20 @@ void YuhuTopLevelBlock::acquire_lock(Value *lockee, int exception_action) {
   // llvm::-qualified: HotSpot declares its own global ::Metadata (codeBlob.hpp).
   llvm::MDNode *lock_tag = NULL;
   if (YuhuEscapeAnalysis) {
-    SmallVector<llvm::Metadata *, 1> rid_ops;
+    // Lock elision Phase C.3b Tier 2: the tag is `!{i32 rid, i32 depth}`.  Operand 0 is
+    // the region id (unchanged, C.3a); operand 1 is THIS monitor's depth in the frame's
+    // monitor stack -- `monitor == num_monitors()` before the ++ below, i.e. 0 for the
+    // outermost synchronized block, 1 for one nested directly inside it.  This is the
+    // same index as the BasicObjectLock slot just used, but it is NOT the slot (Yuhu
+    // reuses a slot for sequential blocks): it is the logical nesting depth a deopt
+    // bundle's num_monitors counts, so escape analysis can attribute each eliminated
+    // monitor to the right owner position (record_scalar_lock_owner_at_depth) instead of
+    // reconstructing the stack from the CFG.
+    SmallVector<llvm::Metadata *, 2> rid_ops;
     rid_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
       llvm::Type::getInt32Ty(builder()->getContext()), lock_rid)));
+    rid_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
+      llvm::Type::getInt32Ty(builder()->getContext()), monitor)));
     lock_tag = llvm::MDNode::get(builder()->getContext(), rid_ops);
   }
 
@@ -3161,9 +3172,14 @@ void YuhuTopLevelBlock::release_lock(int exception_action) {
   const int lock_rid = stack()->monitor_rid(monitor);
   llvm::MDNode *exit_tag = NULL;
   if (YuhuEscapeAnalysis && lock_rid >= 0) {
-    SmallVector<llvm::Metadata *, 1> rid_ops;
+    // Lock elision Phase C.3b Tier 2: mirror the enter's `!{i32 rid, i32 depth}` -- `monitor`
+    // here is the depth being released (num_monitors()-1), the SAME value acquire_lock stamped
+    // for this region, so the exit carries its owner position too.
+    SmallVector<llvm::Metadata *, 2> rid_ops;
     rid_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
       llvm::Type::getInt32Ty(builder()->getContext()), lock_rid)));
+    rid_ops.push_back(llvm::ConstantAsMetadata::get(llvm::ConstantInt::getSigned(
+      llvm::Type::getInt32Ty(builder()->getContext()), monitor)));
     exit_tag = llvm::MDNode::get(builder()->getContext(), rid_ops);
   }
   // Always go through the runtime stub; no inline fast path here.

@@ -473,26 +473,48 @@ void YuhuDebugInformationRecorder::attach_scalar_object(uint64_t statepoint_id, 
     bundle->scalar_objects->append(new (_arena) ScalarObjectInfo(object_index, pool_index, slot_kind, slot_index));
 }
 
-// Lock elision Phase B.2: the escape-analysis pass calls this for every deopt-capable
-// safepoint found inside a synchronized region whose monitorenter/monitorexit stub calls
-// were erased.  Setting the flag makes the MonitorValue emission below pass eliminated=true
-// so relock_objects calls slow_enter instead of asserting the (now unlocked) owner.
-void YuhuDebugInformationRecorder::mark_lock_eliminated(uint64_t statepoint_id) {
-    DeoptBundle* bundle = lookup_deopt_bundle(statepoint_id);
-    if (bundle == NULL) return;  // tolerated: site not deopt-capable or already eliminated
-    bundle->lock_eliminated = true;
-}
-
-// Lock elision Phase C.2: the erased-lock object is also scalar-replaced, so this site's
-// eliminated MonitorValue binds its owner to the lockee ObjectValue (identified by
-// object_index in this bundle's scalar-object pool) instead of the frame slot, and the
-// monitor-object OopMap root claim is dropped (the slot no longer holds a live oop).
-// Called by escape analysis for every marked in-region safepoint it decided to scalarize.
-void YuhuDebugInformationRecorder::record_scalar_lock_owner(uint64_t statepoint_id, int object_index) {
+// Lock elision Phase C.3b Tier 2 (SINK): bind the eliminated monitor at `depth` (0 = oldest,
+// read by EA from operand 1 of the yuhu.monitor.slot / yuhu.lock_enter tag) to candidate
+// `object_index`.  Grows the per-depth list filling skipped depths with -1.  EA now records one
+// entry per NESTED region at that region's OWN depth: object_index >= 0 binds a scalarized
+// lockee, -2 marks a heap-eliminated lockee (B.2 at that depth), and a depth left at -1 (or past
+// the tail) is a monitor NO confined region elided -> emitted live so relock_objects asserts it
+// is already locked rather than slow_entering it.  Each anchor pass fills its own depth, so the
+// passes are independent; the emission loops resolve eliminated/owner per monitor j (see
+// bundle_monitor_eliminated_at / bundle_scalar_lock_owner_at).
+void YuhuDebugInformationRecorder::record_scalar_lock_owner_at_depth(uint64_t statepoint_id, int depth, int object_index) {
     DeoptBundle* bundle = lookup_deopt_bundle(statepoint_id);
     if (bundle == NULL) return;  // tolerated: site not deopt-capable
-    bundle->lock_eliminated = true;
-    bundle->lock_object_index = object_index;
+    assert(depth >= 0, "negative monitor depth");
+    if (bundle->scalar_lock_owners == NULL)
+        bundle->scalar_lock_owners = new (_arena) GrowableArray<int>(_arena, 2, 0, -1);
+    GrowableArray<int>* owners = bundle->scalar_lock_owners;
+    while (owners->length() <= depth)
+        owners->append(-1);
+    owners->at_put(depth, object_index);
+}
+
+// Lock elision Phase C.3b Tier 2 (SINK): the recorded owner object_index for monitor `depth`
+// at this bundle, or -1 for "no owner bound at that depth" (keep the frame-slot owner + OopMap
+// root claim, and for a plain -1 emit the monitor live).  A bundle that carries no per-depth list
+// never had an elided lock recorded, so every depth reads back as -1 (live).
+static int bundle_scalar_lock_owner_at(const DeoptBundle* bundle, int depth) {
+    if (bundle->scalar_lock_owners == NULL)
+        return -1;
+    if (depth < 0 || depth >= bundle->scalar_lock_owners->length())
+        return -1;
+    return bundle->scalar_lock_owners->at(depth);
+}
+
+// Lock elision Phase C.3b Tier 2: is the monitor at THIS depth eliminated (erased lock stub,
+// re-acquired by relock_objects via slow_enter)?  scalar_lock_owners is the single source of
+// truth: a depth is eliminated iff some confined region bound an owner there -- object_index >= 0
+// (scalar lockee) or the -2 heap-eliminated sentinel (B.2 lockee read from the frame slot).  A -1
+// entry, a missing tail entry, or no list at all means NO confined region claimed that monitor,
+// so it stayed a live lock the compiled code still releases -- emit eliminated=false and
+// relock_objects asserts it is already locked instead of double-acquiring it.
+static bool bundle_monitor_eliminated_at(const DeoptBundle* bundle, int depth) {
+    return bundle_scalar_lock_owner_at(bundle, depth) != -1;
 }
 
 void YuhuDebugInformationRecorder::register_global_var(uint64_t unique_id, GlobalVarType global_var_type, uint64_t target_value, jobject jobj) {
@@ -1118,11 +1140,10 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                             YUHU_STACK_MAP_LOG("[StackMap] statepoint=%llu j=%d monitor_object_offset_in_bytes: %d", (unsigned long long)bundle->statepoint_id,
                                                j, monitor_object_offset_in_bytes);
                         }
-                        // Phase C.2: the lockee was scalarized, its monitor-slot home was
-                        // erased by EA, so the slot holds no live oop -- claiming it would
-                        // present garbage to GC.  The object itself needs no root: it does
-                        // not exist until realloc_objects materializes the ObjectValue.
-                        if (bundle->lock_object_index < 0) {
+                        // Phase C.2/C.3b: claim this monitor-slot root only when the lockee
+                        // at THIS depth stayed a heap object.  A scalarized lockee's home was
+                        // erased by EA, so its slot holds no live oop (see bundle_scalar_lock_owner_at).
+                        if (bundle_scalar_lock_owner_at(bundle, j) < 0) {
                             oopmap->set_oop(YuhuStack::slot2reg(monitor_object_offset_in_bytes >> LogBytesPerWord));
                         }
                     }
@@ -1437,8 +1458,9 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                     for (int j = 0; j < bundle->num_monitors; ++j) {
                         int monitor_object_offset_in_bytes = (adjust_words + frame_entry->stack_words + (max_monitors - j - 1) * 2 + 1) * wordSize;
 
+                        const int owner_idx = bundle_scalar_lock_owner_at(bundle, j);
                         ScopeValue *scopeValue = NULL;
-                        // Phase C.2: bind the eliminated monitor's owner to the lockee's
+                        // Phase C.2/C.3b: bind the eliminated monitor's owner to the lockee's
                         // ObjectValue in this scope's pool (object_index = the EA candidate
                         // index, the same key ScalarObjectInfo carries).  compiledVFrame::
                         // monitors() then yields MonitorInfo(..., eliminated=true,
@@ -1446,22 +1468,25 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                         // this ObjectValue into a fresh oop before relock_objects
                         // slow_enters it.  On lookup miss fall back to the slot home (the
                         // EA eligibility guard makes this unreachable; stay safe anyway).
-                        if (bundle->lock_object_index >= 0) {
+                        if (owner_idx >= 0) {
                             for (int sovh_index = 0; sovh_index < sov_holders.length(); ++sovh_index) {
                                 ScalarObjectValueHolder sovh = sov_holders.at(sovh_index);
-                                if (sovh.scalar_object->object_index == bundle->lock_object_index) {
+                                if (sovh.scalar_object->object_index == owner_idx) {
                                     scopeValue = sovh.scope_value;
                                     break;
                                 }
                             }
-                            assert(scopeValue != NULL, "C.2 lockee must have an ObjectValue in the scope pool");
+                            assert(scopeValue != NULL, "C.2/C.3b lockee must have an ObjectValue in the scope pool");
                         }
                         if (scopeValue == NULL) {
                             scopeValue = new LocationValue(Location::new_stk_loc(Location::oop, monitor_object_offset_in_bytes));
                         }
                         Location basicLockLoc = Location::new_stk_loc(Location::normal, monitor_object_offset_in_bytes - wordSize);
 
-                        monitors->append(new MonitorValue(scopeValue, basicLockLoc, bundle->lock_eliminated));
+                        // Phase C.3b Tier 2: eliminated is resolved PER monitor depth, so a
+                        // bundle that holds an eliminated confined lock AND a live enclosing /
+                        // nested lock describes both correctly to relock_objects().
+                        monitors->append(new MonitorValue(scopeValue, basicLockLoc, bundle_monitor_eliminated_at(bundle, j)));
                     }
                 }
                 // Create DebugTokens from the ScopeValue arrays

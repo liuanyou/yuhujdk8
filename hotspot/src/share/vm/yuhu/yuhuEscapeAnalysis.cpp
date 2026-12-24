@@ -406,6 +406,15 @@ struct SlotHandoff {
   // double-lock) both appear here, which is what keeps the old single-object
   // multi-block behaviour intact.
   SmallVector<unsigned, 2> ConfinedLockRids;
+  // Lock elision Phase C.3b Tier 2: the monitor NESTING DEPTH of each region in
+  // ConfinedLockRids, read from operand 1 of the same `!yuhu.monitor.slot` tag (parallel
+  // index: ConfinedLockDeps[i] is ConfinedLockRids[i]'s depth; 0 = outermost synchronized
+  // block).  acquire_lock stamps it from num_monitors() before the ++, so it is the logical
+  // position in the frame monitor stack a deopt bundle's num_monitors counts -- NOT the
+  // BasicObjectLock slot (Yuhu reuses one slot for sequential blocks).  Handed to
+  // elideLocksForAnchor so a nested region can tell its own depth from a sibling's without
+  // reconstructing the monitor stack from the CFG.
+  SmallVector<unsigned, 2> ConfinedLockDeps;
   // The anchor plus every reload the walk joined, i.e. the whole alias class of the
   // object, handed out after the walk for step 0's region attribution
   // (analyzeBarrierRegions): a barrier of a store through a *reloaded* reference to
@@ -992,8 +1001,16 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
             // nothing, and the elision pass declines to touch an unnamed region.
             {
               jint LockRid = 0;
-              if (readIntMetadataOp(SI, "yuhu.monitor.slot", 0, LockRid) && LockRid >= 0)
+              if (readIntMetadataOp(SI, "yuhu.monitor.slot", 0, LockRid) && LockRid >= 0) {
                 Out_Handoff.ConfinedLockRids.push_back((unsigned)LockRid);
+                // Phase C.3b Tier 2: the region's monitor depth is stamped as operand 1 of
+                // the same tag.  An older single-operand tag has no depth -> record 0 (the
+                // outermost depth), which is the only shape that pre-ID tag could mean.
+                jint LockDepth = 0;
+                if (!readIntMetadataOp(SI, "yuhu.monitor.slot", 1, LockDepth) || LockDepth < 0)
+                  LockDepth = 0;
+                Out_Handoff.ConfinedLockDeps.push_back((unsigned)LockDepth);
+              }
             }
             continue;
           }
@@ -2263,7 +2280,7 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
 // lock was held, so no surviving bundle claimed it.  Phase B.2 removes that
 // restriction: a region that holds the monitor across a deopt-capable safepoint is
 // also elided, and each such safepoint's DeoptBundle is marked via
-// mark_lock_eliminated() so the recorder emits MonitorValue(eliminated=true).
+// record_scalar_lock_owner_at_depth() so the recorder emits MonitorValue(eliminated=true).
 // relock_objects() then calls ObjectSynchronizer::slow_enter to re-acquire the
 // erased monitor before resuming in the interpreter, instead of asserting the
 // (now unlocked) owner.  The object stays heap-allocated and the !yuhu.monitor.slot
@@ -2343,10 +2360,25 @@ static bool couldDeoptHoldingMonitor(const CallBase *CB, uint64_t *SidOut = null
   return true;
 }
 
+// Phase C.3b Tier 2: one structure per synchronized block (region) of an anchor.  A lockee
+// may own several regions (re-entrant / multiple blocks), each with its OWN monitor depth and
+// its OWN set of held safepoints, so the data is kept per region and never aggregated.
+//   Rid   -- the region id stamped on the enter/monitor.slot/exit tags (acquire_lock mints one
+//            per monitorenter); identifies which enter/exit calls belong to this block.
+//   Depth -- this region's monitor nesting depth (operand 1 of the tag, == num_monitors() at
+//            acquire time, 0 = outermost).  The owner is bound at THIS depth, not a max.
+//   Sids  -- every deopt-capable safepoint reachable while this monitor is held, INCLUDING
+//            those nested inside a deeper child region (this monitor is held across them too).
+struct LockRegion {
+  unsigned Rid = 0;
+  unsigned Depth = 0;
+  SmallVector<uint64_t, 4> Sids;
+};
+
 static bool elideLocksForAnchor(Function &F,
                                 const SmallVectorImpl<unsigned> &Rids,
-                                unsigned *NumMarkedSafepoints = nullptr,
-                                SmallVectorImpl<uint64_t> *MarkedSids = nullptr) {
+                                const SmallVectorImpl<unsigned> &Deps,
+                                SmallVectorImpl<LockRegion> *RegionsOut) {
   // (1) This object's regions are exactly those named by Rids, collected from its
   //     monitor-slot stores in classifyAllocation.  Both the monitorenter stub call and
   //     every matching monitorexit (the normal one AND the exceptional one, which lives in
@@ -2357,6 +2389,13 @@ static bool elideLocksForAnchor(Function &F,
   //     monitorexit block can have no in-IR predecessor at this stage yet must still be
   //     erased.  Dropping the old whole-function "every monitor slot writes this anchor"
   //     veto is what makes an independent second lockee elidable (Phase C.3a).
+  //
+  //     Phase C.3b Tier 2: Deps[i] is Rids[i]'s monitor nesting depth (operand 1 of the
+  //     yuhu.monitor.slot tag, stamped by acquire_lock from num_monitors()).  Depth is a
+  //     PER-REGION property: one lockee may be re-acquired at several depths (the legal shape
+  //     synchronized(a){ synchronized(b){ synchronized(a){} } } gives a at depths 0 AND 2 with
+  //     b at depth 1), so there is no single "anchor depth" and no max over Deps.  Each region
+  //     is attributed / bound at its OWN tagged depth, read per-enter below (tagDepth).
   if (Rids.empty())
     return false;  // Phase A flagged it, but no named monitor region is present
 
@@ -2366,6 +2405,15 @@ static bool elideLocksForAnchor(Function &F,
     if (readIntMetadataOp(I, Tag, 0, R) && R >= 0)
       return (int)R;
     return -1;  // a call stamped before the region id existed -> unattributable
+  };
+  // Phase C.3b Tier 2: operand 1 of the same tag is the monitor depth.  An enter/exit for one
+  // of OUR rids carries it too; a pre-depth tag reads back as 0 (the only meaning it could
+  // have).  Read per call so the walk can compare a foreign sibling's depth against ours.
+  auto tagDepth = [](const llvm::Instruction *I, const char *Tag) -> unsigned {
+    jint D = 0;
+    if (readIntMetadataOp(I, Tag, 1, D) && D > 0)
+      return (unsigned)D;
+    return 0;
   };
 
   SmallPtrSet<CallBase *, 8> Enters;
@@ -2387,22 +2435,25 @@ static bool elideLocksForAnchor(Function &F,
   if (Enters.empty() || Exits.empty())
     return false;  // no monitorenter/monitorexit pair carries this object's region ids
 
-  // (2)+(3) Region walk, for HAZARD detection only (exits are already collected above).
-  //     Forward from each enter along real successors, stopping where one of OUR exits sits
-  //     (past it the lock is released).  A foreign rid reached inside our span is a NESTED
-  //     sibling region (another object's lock, or another synchronized block nested in this
-  //     one).  Phase C.3b Tier 1 skips such a sibling -- its own enter/exit stay for that
-  //     region's elision pass -- and only elides through it when the whole outer region is
-  //     safepoint-free; a surviving deopt-capable safepoint would need TWO eliminated owners
-  //     in one bundle, which the single lock_object_index cannot describe -> refused after the
-  //     walk.  Disjoint blocks never trip this: a sibling region's calls carry a different rid
-  //     and lie past our exit, unreached.  Collect every deopt-capable safepoint
-  //     in the held span for B.2 / C.2 marking.
-  SmallVector<uint64_t, 8> MarkStatepointIds;
-  DenseSet<uint64_t> MarkedSeen;
-  bool sawForeignMonitor = false;  // Phase C.3b Tier 1: a sibling region nested inside ours
+  // (2)+(3) Region walk: attribute safepoints PER REGION (per enter / per rid).  Forward from
+  //     each enter along real successors, stopping where one of OUR exits sits (past it this
+  //     lock is released).  A foreign enter DEEPER than this region (FD > Ed) is a nested child:
+  //     its own elision pass erases its calls, so we skip the enter/exit instruction but KEEP
+  //     walking its body -- this monitor stays held across the child's safepoints, so they go
+  //     into THIS region's Sids and the child's into the child's.  A foreign enter/exit at our
+  //     depth or shallower (FD <= Ed) is a sibling/enclosing boundary, outside our span -> stop.
+  //     Each region carries its OWN tagged depth (Ed), which is the position its owner is bound
+  //     at in the shared bundle; a bundle held by several eliminated regions ends up with one
+  //     owner per depth, and a depth no confined region claims is emitted live (the eliminated
+  //     flag is now resolved per monitor, see bundle_monitor_eliminated_at).  Disjoint blocks
+  //     never trip this: a sibling's calls carry a different rid and lie past our exit, unreached.
   for (CallBase *E : Enters) {
     const int Er = tagRid(E, "yuhu.lock_enter");  // >= 0 and in RidSet by construction
+    const unsigned Ed = tagDepth(E, "yuhu.lock_enter");  // THIS region's own monitor depth (per-enter, never aggregated)
+    LockRegion Region;
+    Region.Rid = (Er >= 0) ? (unsigned)Er : 0u;
+    Region.Depth = Ed;
+    DenseSet<uint64_t> RegionSeen;
     BasicBlock *StartBB = E->getParent();
     SmallVector<BasicBlock *, 8> Work;
     SmallPtrSet<const BasicBlock *, 16> Visited;
@@ -2428,12 +2479,10 @@ static bool elideLocksForAnchor(Function &F,
         if (CB->getMetadata("yuhu.lock_enter")) {
           if (tagRid(CB, "yuhu.lock_enter") == Er)
             continue;  // this enter itself (or a back-edge re-reaching it)
-          // A foreign lock acquired inside our span: a nested sibling.  Skip it -- its own
-          // enter/exit remain for that region's elision pass.  Safe to elide through only when
-          // no surviving safepoint is reached while nested (checked after the walk); otherwise
-          // this is the C.3b Tier 2 shape (a bundle would carry two eliminated owners).
-          sawForeignMonitor = true;
-          continue;
+          if (tagDepth(CB, "yuhu.lock_enter") > Ed)
+            continue;  // nested child region: skip its enter call, keep walking its body (we hold across it)
+          EndsHere = true;  // sibling / enclosing lock at our depth or shallower: outside our span
+          break;
         }
         if (CB->getMetadata("yuhu.lock_exit")) {
           if (tagRid(CB, "yuhu.lock_exit") == Er) {
@@ -2441,33 +2490,27 @@ static bool elideLocksForAnchor(Function &F,
             EndsHere = true;
             break;  // our own release: stop here; a sibling enter later in this block is outside us
           }
-          // A sibling region's release nested inside ours (its enter was skipped above).
-          sawForeignMonitor = true;
-          continue;
+          if (tagDepth(CB, "yuhu.lock_exit") > Ed)
+            continue;  // a nested child's release (its enter was skipped above); still inside our span
+          // An enclosing region's release reached without our own (an exception edge that
+          // bypasses our exit): past it the frame no longer holds our monitor -> stop.
+          EndsHere = true;
+          break;
         }
         uint64_t Sid = 0;
-        if (couldDeoptHoldingMonitor(CB, &Sid) && MarkedSeen.insert(Sid).second)
-          MarkStatepointIds.push_back(Sid);  // B.2: this bundle must report the lock eliminated
+        if (couldDeoptHoldingMonitor(CB, &Sid) && RegionSeen.insert(Sid).second)
+          Region.Sids.push_back(Sid);  // this region holds the monitor across Sid (nested children included)
       }
       if (EndsHere)
-        continue;  // stop expanding at the release
+        continue;  // stop expanding at the release / sibling boundary
       for (BasicBlock *Succ : successors(BB))
         Work.push_back(Succ);
     }
     if (!ReachedExit)
       return false;  // this enter's release is not in the compiled scope -> leave it held
+    if (RegionsOut)
+      RegionsOut->push_back(Region);
   }
-
-  // Phase C.3b Tier 1: an entirely call-free nested region (a sibling lock fully inside one
-  // of our regions, no deopt-capable safepoint in our span) is safe to elide THROUGH -- no
-  // surviving bundle claims either monitor, and the sibling's own pass erases its calls.
-  // If any safepoint survived while we (and the nested monitor) held it, that bundle would
-  // need to describe TWO eliminated owners at once, which the single lock_object_index cannot
-  // -> refuse and leave the whole region retained.  Lifting this is Tier 2 (per-monitor owner
-  // list in the DeoptBundle).  Disjoint blocks never set sawForeignMonitor, so C.3a is
-  // unaffected.
-  if (sawForeignMonitor && !MarkStatepointIds.empty())
-    return false;
 
   // (4) Erase this object's attributed lock calls only -- the enters and exits matched by
   //     rid above (every region exit, including the CFG-unreachable exceptional one).
@@ -2478,21 +2521,10 @@ static bool elideLocksForAnchor(Function &F,
   for (CallBase *CB : Exits)
     CB->eraseFromParent();
 
-  // (5) Phase B.2: mark each surviving in-region deopt bundle eliminated, so its
-  //     MonitorValue carries eliminated=true and relock_objects calls
-  //     ObjectSynchronizer::slow_enter to re-acquire the erased monitor instead of
-  //     asserting the (now unlocked) owner.  When MarkStatepointIds is empty this is
-  //     the B.1 safepoint-free case and the loop is a no-op.
-  YuhuDebugInformationRecorder *Rec = YuhuDebugInformationRecorder::get();
-  for (uint64_t Sid : MarkStatepointIds)
-    Rec->mark_lock_eliminated(Sid);
-  if (NumMarkedSafepoints)
-    *NumMarkedSafepoints = static_cast<unsigned>(MarkStatepointIds.size());
-  // Phase C.2: hand the marked ids to the caller so it can upgrade each bundle to a
-  // scalar lock owner (record_scalar_lock_owner) once the candidate's eligibility for
-  // scalarization across these safepoints is confirmed.  Behavior unchanged when null.
-  if (MarkedSids)
-    MarkedSids->append(MarkStatepointIds.begin(), MarkStatepointIds.end());
+  // (5) The caller reads RegionsOut: each region carries its own Depth + Sids, which drive both
+  //     the per-depth eliminated/owner marking (record_scalar_lock_owner_at_depth) and the
+  //     scalarization gate ("every region is safepoint-free, or all of its safepoints carry the
+  //     lockee").  No flat safepoint list or count is needed any more.
   return true;
 }
 
@@ -2563,7 +2595,7 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   // object is not otherwise scalarizable).  elideLocksForAnchor erases the stub calls
   // for every entry; entries with a reserved index are ALSO scalarized when the region
   // turns out safepoint-free (Phase C.1).
-  struct LockCand { Instruction *Anchor; int ScalarIdx; SmallVector<unsigned, 2> Rids; };
+  struct LockCand { Instruction *Anchor; int ScalarIdx; SmallVector<unsigned, 2> Rids; SmallVector<unsigned, 2> Deps; };
   SmallVector<LockCand, 4> LockCandidates;
 
   // Map of every frame-slot load/store in this (post-inlining) function, so the
@@ -2770,7 +2802,7 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     // when the region turns out safepoint-free; the rest stay heap-allocated (B.1/B.2).
     if (YuhuLockElision && St == YuhuEscapeState::NoEscape && Handoff.LockedConfined) {
       const int SIdx = Defer ? (int)ScalarCandidates.size() - 1 : -1;
-      LockCandidates.push_back({&I, SIdx, Handoff.ConfinedLockRids});
+      LockCandidates.push_back({&I, SIdx, Handoff.ConfinedLockRids, Handoff.ConfinedLockDeps});
     }
   }
 
@@ -2830,69 +2862,98 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   //
   // Phase C.2 lifts the NumMarked == 0 gate: when every marked in-region safepoint's
   // bundle registers the lockee as a scalar object (a yuhu.slot.oop home store exists at
-  // that statepoint id, the exact sites step 1's attach_scalar_object feeds), upgrade
-  // each marked bundle via record_scalar_lock_owner: the recorder then binds the
-  // eliminated MonitorValue's owner to the lockee's ObjectValue and drops the monitor-
-  // slot OopMap root claim, so realloc_objects materializes the lockee and relock_objects
-  // slow_enters it at deopt.  The slot store can then be erased like C.1: after the B.2
-  // stub-call erasure and this owner rebinding, nothing reads the slot anymore.  A
-  // marked site WITHOUT a lockee registration refuses C.2 and keeps the plain B.2 heap
-  // behavior (LocationValue owner + slot root claim).
+  // that statepoint id, the exact sites step 1's attach_scalar_object feeds), bind the
+  // eliminated MonitorValue's owner to the lockee's ObjectValue and drop the monitor-slot
+  // OopMap root claim, so realloc_objects materializes the lockee and relock_objects
+  // slow_enters it at deopt.  The slot store can then be erased like C.1.
+  //
+  // Phase C.3b Tier 2 extends this to NESTED regions: each synchronized block is one
+  // LockRegion {rid, depth, sids}, and its owner is bound AT ITS OWN DEPTH via
+  // record_scalar_lock_owner_at_depth.  A bundle held by several eliminated regions gets one
+  // owner per depth; a depth no confined region claims (an enclosing non-escaped lock) stays
+  // live and is emitted with eliminated=false, so relock_objects asserts it is already locked
+  // rather than slow_entering it.  Each anchor records only its own regions, so the passes are
+  // independent and order-insensitive -- no group commit.  A region that is held across a
+  // safepoint but whose lockee cannot be scalarized records the heap-eliminated sentinel
+  // (object stays heap, owner read from the surviving slot) -- the per-depth form of B.2.
   bool LockElided = false;
   YuhuDebugInformationRecorder *Rec = YuhuDebugInformationRecorder::get();
+  const int kHeapEliminatedLockOwner = -2;  // eliminated at this depth but lockee stayed a heap object (B.2): owner from the frame slot, root claim kept
   for (LockCand &LC : LockCandidates) {
-    unsigned NumMarked = 0;
-    SmallVector<uint64_t, 8> MarkedSids;
-    const bool Elided = elideLocksForAnchor(F, LC.Rids, &NumMarked, &MarkedSids);
+    SmallVector<LockRegion, 4> Regions;
+    const bool Elided = elideLocksForAnchor(F, LC.Rids, LC.Deps, &Regions);
+
+    // Does this anchor have a reserved, un-refused deferred scalar candidate at all?
+    const bool ScalarOK = LC.ScalarIdx >= 0 &&
+                          !ScalarCandidates[LC.ScalarIdx].OopSlotHasDifferentAllocas &&
+                          !ScalarCandidates[LC.ScalarIdx].SharedBarrierRegion;
+
+    // The lockee is registered as a scalar home at a statepoint exactly when scalarReplace's
+    // attach predicate fires: a !yuhu.slot.oop store whose VALUE operand is the anchor carries
+    // that statepoint id.  SlotOops itself only proves the anchor is one of the operands, so
+    // re-check value identity here (the classifier collects by reachability, not identity).
+    auto lockeeRegisteredAt = [&](uint64_t Sid) -> bool {
+      for (const StoreInst *SI : ScalarCandidates[LC.ScalarIdx].SlotOops) {
+        if (SI->getValueOperand() != LC.Anchor)
+          continue;
+        uint64_t StoreSid = 0;
+        if (slotOopStatepointId(SI, &StoreSid) && StoreSid == Sid)
+          return true;
+      }
+      return false;
+    };
+
     bool ConfirmedScalar = false;
     bool ConfirmedScalarMarked = false;
-    if (Elided && LC.ScalarIdx >= 0 &&
-        !ScalarCandidates[LC.ScalarIdx].OopSlotHasDifferentAllocas &&
-        !ScalarCandidates[LC.ScalarIdx].SharedBarrierRegion) {
-      if (NumMarked == 0) {
+    unsigned NumMarked = 0;
+    if (Elided) {
+      // "Let it go" only when EVERY region is safepoint safe: it holds no deopt-capable
+      // safepoint, or every safepoint it holds -- including a nested child's, which this monitor
+      // is also held across -- registers this lockee as a scalar home.  All regions of one
+      // anchor share one object, so the decision is all-or-nothing per anchor (an object is
+      // either scalar-replaced everywhere or heap everywhere).  lockeeRegisteredAt is reached
+      // only when ScalarOK held, so LC.ScalarIdx is a valid index.
+      bool AllRegionsSafe = ScalarOK;
+      bool HasAnySafepoint = false;
+      DenseSet<uint64_t> Distinct;
+      for (const LockRegion &R : Regions) {
+        for (uint64_t Sid : R.Sids) {
+          HasAnySafepoint = true;
+          Distinct.insert(Sid);
+          if (AllRegionsSafe && !lockeeRegisteredAt(Sid))
+            AllRegionsSafe = false;
+        }
+      }
+      NumMarked = static_cast<unsigned>(Distinct.size());
+      // Bind each region's eliminated monitor at its OWN depth: the anchor's ObjectValue when
+      // scalarizing, else the heap-eliminated sentinel (per-depth B.2).  A region with no
+      // safepoint records nothing (pure B.1/C.1).
+      const int Owner = AllRegionsSafe ? LC.ScalarIdx : kHeapEliminatedLockOwner;
+      for (const LockRegion &R : Regions)
+        for (uint64_t Sid : R.Sids)
+          Rec->record_scalar_lock_owner_at_depth(Sid, (int)R.Depth, Owner);
+      // Erase the BasicObjectLock store + un-defer only when every region is safe; the object
+      // then scalar-replaces and realloc_objects materializes the lockee at deopt.
+      if (AllRegionsSafe) {
         eraseMonitorSlotStores(F, LC.Anchor);
         ScalarCandidates[LC.ScalarIdx].DeferToElision = false;
-        ConfirmedScalar = true;
-      } else {
-        // C.2 eligibility guard (Change 4): every marked sid must carry the lockee.
-        // Match scalarReplace's attach predicate exactly: the store's VALUE operand is
-        // the anchor (post-RAUW the alloca) with the statepoint tag on it -- SlotOops
-        // itself only proves the anchor is one of the store's operands.
-        bool AllMarkedHaveLockee = true;
-        for (uint64_t Sid : MarkedSids) {
-          bool Registered = false;
-          for (const StoreInst *SI : ScalarCandidates[LC.ScalarIdx].SlotOops) {
-            if (SI->getValueOperand() != LC.Anchor)
-              continue;
-            uint64_t StoreSid = 0;
-            if (slotOopStatepointId(SI, &StoreSid) && StoreSid == Sid) {
-              Registered = true;
-              break;
-            }
-          }
-          if (!Registered) {
-            AllMarkedHaveLockee = false;
-            break;
-          }
-        }
-        if (AllMarkedHaveLockee) {
-          for (uint64_t Sid : MarkedSids)
-            Rec->record_scalar_lock_owner(Sid, LC.ScalarIdx);
-          eraseMonitorSlotStores(F, LC.Anchor);
-          ScalarCandidates[LC.ScalarIdx].DeferToElision = false;
+        if (HasAnySafepoint)
           ConfirmedScalarMarked = true;
-        }
+        else
+          ConfirmedScalar = true;
       }
     }
     if (YuhuTraceLockElision) {
       errs() << "YuhuLockElision: " << F.getName() << "  ";
       if (!Elided)
-        errs() << "retained the lock (nested/foreign monitor inside the region, or unbalanced scope)";
+        errs() << "retained the lock (no matched enter/exit pair, or unbalanced scope)";
       else if (ConfirmedScalar)
         errs() << "elided a confined monitor lock and scalarized the object (safepoint-free region: Phase C.1)";
       else if (ConfirmedScalarMarked)
+        // More than one region bound here means a NESTED shape elided across a surviving
+        // safepoint (Phase C.3b Tier 2); a single region is the plain across-safepoint C.2.
         errs() << "elided a confined monitor lock and scalarized the object across " << NumMarked
-               << " safepoint(s) (Phase C.2)";
+               << " safepoint(s) (Phase " << (Regions.size() > 1 ? "C.3b nested" : "C.2") << ")";
       else if (NumMarked == 0)
         errs() << "elided a confined monitor lock (safepoint-free region)";
       else

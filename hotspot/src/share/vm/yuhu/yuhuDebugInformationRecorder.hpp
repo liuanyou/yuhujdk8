@@ -142,20 +142,21 @@ public:
     GrowableArray<MirrorFieldInfo*>* mirror_fields = NULL;
     // M4.1: per-candidate metadata (klass, slot) for ObjectValue construction.
     GrowableArray<ScalarObjectInfo*>* scalar_objects = NULL;
-    // Lock elision Phase B.2: when the escape-analysis pass erases the lock stub
-    // calls in a synchronized region that contains deopt-capable safepoints, it
-    // marks those safepoints' bundles here.  The MonitorValue emission below then
-    // passes eliminated=true, so relock_objects() calls ObjectSynchronizer::slow_enter
-    // to re-acquire the erased lock instead of asserting owner()->is_locked().
-    bool lock_eliminated = false;
-    // Lock elision Phase C.2: when the erased-lock object is ALSO scalar-replaced
-    // (its heap allocation folded into an alloca and reconstructed as an ObjectValue
-    // at deopt), the escape-analysis pass records that candidate's object_index here.
-    // The MonitorValue emission then binds its owner to that ObjectValue instead of
-    // the frame-slot LocationValue (the slot no longer holds a live oop), and the
-    // OopMap drops the now-dead monitor-object root claim.  -1 means the lockee stayed
-    // a heap object (Phase B.2), so the frame-slot owner + root claim are still used.
-    int lock_object_index = -1;
+    // Lock elision Phase B.2 / C.2 / C.3b Tier 2 (SINK): when the escape-analysis pass erases
+    // the lock stub calls in a synchronized region that contains deopt-capable safepoints, it
+    // binds each erased monitor's owner here, one entry per monitor depth (oldest at index 0 --
+    // the same order the "Convert monitors" loop walks).  The MonitorValue emission then passes
+    // eliminated=true and relock_objects() calls ObjectSynchronizer::slow_enter to re-acquire the
+    // erased lock instead of asserting owner()->is_locked().  A NESTED region whose body holds a
+    // surviving safepoint can keep SEVERAL eliminated monitors live at once, so a single index
+    // would not suffice.  An entry >= 0 binds that monitor's owner to the lockee's ObjectValue
+    // (and drops its slot root claim), -2 marks the depth as heap-eliminated (B.2 at that depth:
+    // owner read from the surviving frame slot, root claim kept, re-acquired via slow_enter), and
+    // -1 (or a missing tail entry) means NO confined region elided that monitor -> emitted live
+    // (eliminated=false) so relock_objects asserts it is already locked instead of double-acquiring
+    // it.  This list is the SINGLE source of truth: NULL, or no non-(-1) entry at a depth, is the
+    // sole "not eliminated" signal -- a bundle with no elided lock carries no list at all.
+    GrowableArray<int>* scalar_lock_owners = NULL;
 };
 
 class GlobalVarEntry : public ResourceObj {
@@ -565,17 +566,17 @@ public:
 
   void attach_scalar_object(uint64_t statepoint_id, int object_index, int pool_index, uint8_t slot_kind, int slot_index);
 
-  // Lock elision Phase B.2: mark the DeoptBundle for `statepoint_id` as having
-  // an eliminated lock, so MonitorValue emission passes eliminated=true and
-  // relock_objects re-acquires the erased monitor at deopt time.
-  void mark_lock_eliminated(uint64_t statepoint_id);
-
-  // Lock elision Phase C.2: the erased-lock object is also scalar-replaced, so this
-  // bundle's eliminated MonitorValue must bind its owner to the lockee's ObjectValue
-  // (identified by `object_index` in this site's scalar-object pool) rather than the
-  // frame slot.  Implies the bundle is lock_eliminated; also used to skip the
-  // monitor-object OopMap root claim, since no live oop remains at that slot.
-  void record_scalar_lock_owner(uint64_t statepoint_id, int object_index);
+  // Lock elision Phase C.2 / C.3b Tier 2 (SINK): bind the eliminated monitor at a SPECIFIC depth
+  // (`depth`, 0 = oldest / outermost lock -- read from operand 1 of the yuhu.monitor.slot /
+  // yuhu.lock_enter tag) to the lockee candidate `object_index`.  Escape analysis calls this once
+  // per confined region at that region's OWN depth.  A non-negative `object_index` binds that
+  // monitor's owner to the lockee's ObjectValue (and skips its monitor-object OopMap root claim);
+  // a negative one (-2) marks that depth's lockee as a heap object (Phase B.2 behavior: owner read
+  // from the surviving frame slot, root claim kept, re-acquired via slow_enter).  Out-of-range
+  // depths grow the list, filling skipped depths with -1; a depth left at -1 is a monitor no
+  // confined region elided -> emitted live so relock_objects asserts it is already locked rather
+  // than double-acquiring it.
+  void record_scalar_lock_owner_at_depth(uint64_t statepoint_id, int depth, int object_index);
 
   void register_global_var(uint64_t unique_id, GlobalVarType global_var_type, uint64_t target_value, jobject jobj = NULL);
 
