@@ -97,6 +97,16 @@ package com.example;
  *                            the OUTER lock: the outer region contains a foreign
  *                            monitor, whose eliminated-owner-per-safepoint needs the
  *                            C.3b per-monitor DeoptBundle list (not yet built).
+ *   twoSyncBlocksSameLockee  -> TWO independent (disjoint-in-time) synchronized blocks
+ *                            over the SAME holder object.  This is the shape the
+ *                            monitor-slot / depth cannot tell apart -- both regions
+ *                            reuse one BasicObjectLock slot at depth 0 and store the
+ *                            SAME anchor into it -- so only the per-region id separates
+ *                            them.  Each region is safepoint-free, so under
+ *                            +YuhuLockElision BOTH are elided and the single holder is
+ *                            scalar-replaced once; the result must stay bit-identical
+ *                            to the oracle across the flags-off, elision-on and
+ *                            DeoptimizeALot arms.
  *
  * Fixture constraints that keep the verdicts meaningful:
  *   - Every holder is a plain (non-finalizable) class with a default ctor, so
@@ -690,6 +700,81 @@ public class EscRefFieldTest {
         return acc + ha1 + ha2;
     }
 
+    /**
+     * (9) Two independent synchronized blocks over the SAME lockee object -- the
+     * shape that motivated the per-region id.  Unlike (7) (two distinct lockees) and
+     * (8) (nested), here both `synchronized (h)` regions reuse ONE BasicObjectLock
+     * slot at the same monitor depth (0) and store the SAME anchor into it, so the
+     * slot, the depth and the stored oop are all identical between the two regions.
+     * Only the region id stamped on each monitorenter / monitorexit / monitor.slot
+     * separates them: acquire_lock mints a fresh id per region and records it on the
+     * per-compile frame for the depth, release_lock mirrors the id that is live at
+     * that depth when its exit is emitted, and the second block's enter overwrites
+     * the depth entry only AFTER the first block's exit has already read it (bytecode
+     * order).  Both regions are call/poll-free, so +YuhuLockElision (Phase C.3a)
+     * should elide BOTH and scalar-replace the single holder once.  The oracle pins
+     * the semantic invariant; the script's scenario 8 asserts the elision actually
+     * fired and that the value matches with the flags off, on, and under
+     * DeoptimizeALot.
+     */
+    static long twoSyncBlocksSameLockee(int N) {
+        SyncRefHolder h = new SyncRefHolder();
+        h.a = N ^ HBASE;
+        h.ref = PAYLOAD;
+        synchronized (h) {
+            int k1 = (h.ref == PAYLOAD) ? 1 : 0;   // always 1; first region
+            h.a = h.a * 3 + k1;
+        }
+        synchronized (h) {
+            int k2 = (h.ref == PAYLOAD) ? 2 : 0;   // always 2; same lockee, second region
+            h.a = h.a * 5 + k2;
+        }
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ h.a);
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + h.a;
+    }
+
+    static long twoSyncBlocksSameLockeeOracle(int N) {
+        int ha = N ^ HBASE;
+        ha = ha * 3 + 1;                   // first region: k1 == 1
+        ha = ha * 5 + 2;                   // second region: k2 == 2
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ ha);
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + ha;
+    }
+
     static long check(String tag, long got, long want) {
         if (got != want) {
             System.out.println("FAIL: " + tag + ": got " + got + " want " + want);
@@ -721,6 +806,8 @@ public class EscRefFieldTest {
                   twoIndependentSyncBlocksOracle(warmN));
             check("warm-nestedSync", nestedSyncBlocks(warmN),
                   nestedSyncBlocksOracle(warmN));
+            check("warm-twoSameLockee", twoSyncBlocksSameLockee(warmN),
+                  twoSyncBlocksSameLockeeOracle(warmN));
         }
 
         final int bigN = 100_000;
@@ -743,6 +830,8 @@ public class EscRefFieldTest {
                   twoIndependentSyncBlocksOracle(bigN));
             check("big-nestedSync", nestedSyncBlocks(bigN),
                   nestedSyncBlocksOracle(bigN));
+            check("big-twoSameLockee", twoSyncBlocksSameLockee(bigN),
+                  twoSyncBlocksSameLockeeOracle(bigN));
         }
 
         // The publication fixture must have run through the compiled arm, and

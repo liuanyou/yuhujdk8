@@ -118,9 +118,12 @@
 #      detection (a `ptr addrspace(1)` field load, no decode site).  All read methods still
 #      scalarize -- default-init retires the read refusal, so it is representation-independent.
 #   8. +YuhuLockElision over the multi-lockee synchronized shapes (twoIndependentSyncBlocks /
-#      nestedSyncBlocks) with +YuhuScalarReplacement +DeoptimizeALot +VerifyOops + GC pressure.
+#      twoSyncBlocksSameLockee / nestedSyncBlocks) with +YuhuScalarReplacement +DeoptimizeALot
+#      +VerifyOops + GC pressure.
 #      Phase C.3a attributes each anchor's own lock calls by its per-region id, so the two
-#      DISJOINT blocks are elided AND scalar-replaced; the NESTED shape's outer lockee stays
+#      DISJOINT blocks and the two-blocks-over-the-SAME-object pair are elided AND
+#      scalar-replaced (the id is what separates same-object regions sharing one slot/depth);
+#      the NESTED shape's outer lockee stays
 #      retained (a foreign monitor in-region is the C.3b gap).  Asserts the oracle holds
 #      bitwise, both lockees are NoEscape, the disjoint method shows an elided+scalarized line,
 #      the nested method shows its retained-lock line, and no deopt/relock/GC error appears.
@@ -246,12 +249,14 @@ REF_READONLY_ACCEPTED="readOnlyRefField refReadPublishedToHeap"
 REF_MIRRORED_CO="refStoredThenReadBack"
 # Method refused by the volatile READ grading instead.
 VOL_METHOD=volatilePrimFieldRead
-# Multi-lockee synchronized shapes (disjoint + nested).  Ref-field-bearing lockees
-# confined in more than one synchronized block; under Phase C.3a the DISJOINT pair is
-# elided + scalarized while the NESTED shape's outer lockee stays retained (C.3b).
+# Multi-lockee synchronized shapes (disjoint + same-lockee + nested).  Ref-field-bearing
+# lockees confined in more than one synchronized block; under Phase C.3a the DISJOINT pair
+# AND the two-blocks-over-the-SAME-object pair are elided + scalarized (the per-region id is
+# what separates same-object regions, which share one slot/depth/anchor), while the NESTED
+# shape's outer lockee stays retained (C.3b).
 # Exercised under +YuhuLockElision in scenario 8; collected with the corpus so their IR
 # does not leak and their barrier regions count toward the S1 coverage checks.
-SYNC_METHODS="twoIndependentSyncBlocks nestedSyncBlocks"
+SYNC_METHODS="twoIndependentSyncBlocks twoSyncBlocksSameLockee nestedSyncBlocks"
 ALL_METHODS="$CTRL $REF_METHODS $VOL_METHOD $SYNC_METHODS"
 
 ir_glob_for() {
@@ -1082,13 +1087,16 @@ for m in $SYNC_METHODS; do
 
     # Phase C.3a outcome depends on the shape:
     #   twoIndependentSyncBlocks -> both lockees elided + scalarized (disjoint regions).
+    #   twoSyncBlocksSameLockee  -> the SAME lockee is elided + scalarized across two
+    #                               disjoint-in-time regions that share one slot/depth/anchor
+    #                               -- the per-region id is the only thing separating them.
     #   nestedSyncBlocks         -> the OUTER lockee stays retained (its region holds a
     #                               foreign monitor -> the C.3b gap); the inner may elide.
-    if [ "$m" = "twoIndependentSyncBlocks" ]; then
+    if [ "$m" = "twoIndependentSyncBlocks" ] || [ "$m" = "twoSyncBlocksSameLockee" ]; then
         if grep -E "YuhuLockElision: [^ ]*${m}[^ ]*  elided a confined monitor lock and scalarized" "$LOG8" | grep -q .; then
-            echo "PASS: ${m}() disjoint locks elided + scalarized (Phase C.3a fired)"
+            echo "PASS: ${m}() locks elided + scalarized (Phase C.3a fired)"
         else
-            echo "FAIL: ${m}() disjoint locks were NOT elided/scalarized -- C.3a did not fire:"
+            echo "FAIL: ${m}() locks were NOT elided/scalarized -- C.3a did not fire:"
             grep -E "YuhuLockElision: [^ ]*${m}" "$LOG8" | head -3
             show_verdicts "$m" "$LOG8"
             overall_rc=1
