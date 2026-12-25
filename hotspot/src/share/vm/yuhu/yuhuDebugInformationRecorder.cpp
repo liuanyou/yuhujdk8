@@ -1265,6 +1265,14 @@ void YuhuDebugInformationRecorder::generate_safepoint_and_describe_scope(DebugIn
                                             int64_t ival = (int64_t) sml->constant;
                                             memcpy(&dval, &ival, sizeof(double));
                                             ov->field_values()->append(new ConstantDoubleValue(dval));
+                                        } else if (bt == T_OBJECT || bt == T_ARRAY || bt == T_NARROWOOP) {
+                                            // Reference field folded to a constant by SROA
+                                            // (step-6b default-init null).  Must produce a
+                                            // T_OBJECT-typed StackValue so FieldReassigner's
+                                            // type-agreement assert passes at reassign_fields.
+                                            assert(sml->constant == 0,
+                                                   "constant reference mirror must be null (default-init)");
+                                            ov->field_values()->append(new ConstantOopWriteValue(NULL));
                                         } else {
                                             ov->field_values()->append(new ConstantIntValue((jint) sml->constant));
                                         }
