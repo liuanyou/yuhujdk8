@@ -107,6 +107,21 @@ package com.example;
  *                            scalar-replaced once; the result must stay bit-identical
  *                            to the oracle across the flags-off, elision-on and
  *                            DeoptimizeALot arms.
+ *   reentrantAcrossForeignLock -> the Phase C.3b re-entrant shape the per-monitor
+ *                            owner list exists for: `synchronized (h1) { synchronized
+ *                            (h2) { synchronized (h1) { ... } } }`.  h1 is the SAME
+ *                            lockee at monitor depths 0 and 2 while the unrelated h2
+ *                            sits at depth 1, so one anchor legitimately occupies two
+ *                            stack positions -- the exact case an anchor-level
+ *                            max(depth) aggregate misclassifies.  Each region records
+ *                            its own tagged depth into scalar_lock_owners, so the outer
+ *                            h1 owner lands at depth 0, h2 at depth 1 and the re-entrant
+ *                            h1 at depth 2; relock_objects then rebuilds h1, h2, h1
+ *                            oldest-to-newest.  The Java result is unchanged by elision
+ *                            (a re-entrant enter on a held monitor just bumps the
+ *                            recursion count), so the oracle pins bit-identical output
+ *                            across the flags-off, +YuhuLockElision and DeoptimizeALot
+ *                            arms.
  *
  * Fixture constraints that keep the verdicts meaningful:
  *   - Every holder is a plain (non-finalizable) class with a default ctor, so
@@ -775,6 +790,83 @@ public class EscRefFieldTest {
         return acc + ha;
     }
 
+    /**
+     * (10) Re-entrant nesting across a foreign lockee: `synchronized (h1) {
+     * synchronized (h2) { synchronized (h1) { ... } } }`.  This is the shape that
+     * forces monitor depth to be tracked PER REGION rather than aggregated per
+     * anchor: h1 is acquired twice (depths 0 and 2) around the unrelated h2 (depth
+     * 1).  Collapsing h1 to a single max-depth would make h2 look like a sibling of
+     * h1 and stop the hazard walk early.  Instead each synchronized block mints its
+     * own region id and carries its own tagged depth, so elision records the h1 owner
+     * at depth 0, the h2 owner at depth 1 and the re-entrant h1 owner at depth 2.
+     * Semantically the inner `synchronized (h1)` re-enters a monitor this thread
+     * already holds, so the computed result is identical with and without elision --
+     * the oracle only checks that invariant (scenario 8 in the runner).
+     */
+    static long reentrantAcrossForeignLock(int N) {
+        SyncRefHolder h1 = new SyncRefHolder();
+        SyncRefHolder h2 = new SyncRefHolder();
+        h1.a = N ^ HBASE;
+        h2.a = (N ^ HBASE) + 3;
+        h1.ref = PAYLOAD;
+        h2.ref = PAYLOAD;
+        synchronized (h1) {                 // depth 0: h1
+            synchronized (h2) {             // depth 1: h2 (foreign lockee)
+                synchronized (h1) {         // depth 2: h1 again (re-entrant)
+                    int k1 = (h1.ref == PAYLOAD) ? 1 : 0;   // always 1
+                    int k2 = (h2.ref == PAYLOAD) ? 1 : 0;   // always 1
+                    h1.a = h1.a * 3 + k1;
+                    h2.a = h2.a * 7 + k2;
+                }
+            }
+        }
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ h1.a) + h2.a;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + h1.a + h2.a;
+    }
+
+    static long reentrantAcrossForeignLockOracle(int N) {
+        int ha1 = N ^ HBASE;
+        int ha2 = (N ^ HBASE) + 3;
+        ha1 = ha1 * 3 + 1;                 // k1 == 1
+        ha2 = ha2 * 7 + 1;                 // k2 == 1
+
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ ha1) + ha2;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + ha1 + ha2;
+    }
+
     static long check(String tag, long got, long want) {
         if (got != want) {
             System.out.println("FAIL: " + tag + ": got " + got + " want " + want);
@@ -808,6 +900,8 @@ public class EscRefFieldTest {
                   nestedSyncBlocksOracle(warmN));
             check("warm-twoSameLockee", twoSyncBlocksSameLockee(warmN),
                   twoSyncBlocksSameLockeeOracle(warmN));
+            check("warm-reentrantAcrossForeign", reentrantAcrossForeignLock(warmN),
+                  reentrantAcrossForeignLockOracle(warmN));
         }
 
         final int bigN = 100_000;
@@ -832,6 +926,8 @@ public class EscRefFieldTest {
                   nestedSyncBlocksOracle(bigN));
             check("big-twoSameLockee", twoSyncBlocksSameLockee(bigN),
                   twoSyncBlocksSameLockeeOracle(bigN));
+            check("big-reentrantAcrossForeign", reentrantAcrossForeignLock(bigN),
+                  reentrantAcrossForeignLockOracle(bigN));
         }
 
         // The publication fixture must have run through the compiled arm, and
