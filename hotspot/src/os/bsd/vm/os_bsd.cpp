@@ -108,6 +108,7 @@
 
 #ifdef __APPLE__
 # include <mach/mach.h> // semaphore_* API
+# include <mach/mach_time.h> // mach_absolute_time / mach_timebase_info
 # include <mach-o/dyld.h>
 # include <sys/proc_info.h>
 # include <objc/objc-auto.h>
@@ -128,7 +129,13 @@
 julong os::Bsd::_physical_memory = 0;
 
 
+#ifdef __APPLE__
+uint32_t          os::Bsd::_timebase_numer = 0;
+uint32_t          os::Bsd::_timebase_denom = 1;  // never 0: guards the divide if clock_init() is skipped
+volatile uint64_t os::Bsd::_max_abstime    = 0;
+#else
 int (*os::Bsd::_clock_gettime)(clockid_t, struct timespec *) = NULL;
+#endif
 pthread_t os::Bsd::_main_thread;
 int os::Bsd::_page_size = -1;
 
@@ -974,13 +981,19 @@ jlong os::javaTimeMillis() {
   return jlong(time.tv_sec) * 1000  +  jlong(time.tv_usec / 1000);
 }
 
+#ifndef __APPLE__
 #ifndef CLOCK_MONOTONIC
 #define CLOCK_MONOTONIC (1)
+#endif
 #endif
 
 #ifdef __APPLE__
 void os::Bsd::clock_init() {
-        // XXXDARWIN: Investigate replacement monotonic clock
+  mach_timebase_info_data_t tb;
+  if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.denom != 0) {
+    _timebase_numer = tb.numer;
+    _timebase_denom = tb.denom;
+  }
 }
 #else
 void os::Bsd::clock_init() {
@@ -994,6 +1007,29 @@ void os::Bsd::clock_init() {
 }
 #endif
 
+
+#ifdef __APPLE__
+
+jlong os::javaTimeNanos() {
+    const uint64_t tm = mach_absolute_time();
+    const uint64_t now = (tm * Bsd::_timebase_numer) / Bsd::_timebase_denom;
+    const uint64_t prev = Bsd::_max_abstime;
+    if (now <= prev) {
+      return prev;   // same or retrograde time;
+    }
+    const uint64_t obsv = Atomic::cmpxchg(now, (volatile jlong*)&Bsd::_max_abstime, prev);
+    assert(obsv >= prev, "invariant");   // Monotonicity
+    // If the CAS succeeded then we're done and return "now".
+    // If the CAS failed and the observed value "obsv" is >= now then
+    // we should return "obsv".  If the CAS failed and now > obsv > prv then
+    // some other thread raced this thread and installed a new value, in which
+    // case we just return obsv.  No loop is required; occasionally discarding a
+    // higher "now" in deference to a freshly installed obsv is benign and greatly
+    // reduces coherence traffic on this hot RW location.
+    return (prev == obsv) ? now : obsv;
+}
+
+#else // __APPLE__
 
 jlong os::javaTimeNanos() {
   if (Bsd::supports_monotonic_clock()) {
@@ -1010,6 +1046,8 @@ jlong os::javaTimeNanos() {
     return 1000 * usecs;
   }
 }
+
+#endif // __APPLE__
 
 void os::javaTimeNanos_info(jvmtiTimerInfo *info_ptr) {
   if (Bsd::supports_monotonic_clock()) {
