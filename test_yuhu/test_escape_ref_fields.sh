@@ -1085,29 +1085,30 @@ for m in $SYNC_METHODS; do
         overall_rc=1
     fi
 
-    # Phase C.3a outcome depends on the shape:
-    #   twoIndependentSyncBlocks -> both lockees elided + scalarized (disjoint regions).
-    #   twoSyncBlocksSameLockee  -> the SAME lockee is elided + scalarized across two
-    #                               disjoint-in-time regions that share one slot/depth/anchor
-    #                               -- the per-region id is the only thing separating them.
-    #   nestedSyncBlocks         -> the OUTER lockee stays retained (its region holds a
-    #                               foreign monitor -> the C.3b gap); the inner may elide.
-    if [ "$m" = "twoIndependentSyncBlocks" ] || [ "$m" = "twoSyncBlocksSameLockee" ]; then
-        if grep -E "YuhuLockElision: [^ ]*${m}[^ ]*  elided a confined monitor lock and scalarized" "$LOG8" | grep -q .; then
-            echo "PASS: ${m}() locks elided + scalarized (Phase C.3a fired)"
-        else
-            echo "FAIL: ${m}() locks were NOT elided/scalarized -- C.3a did not fire:"
+    # Phase C.3a/C.3b outcome for these shapes -- all three now elide BOTH locks and
+    # scalar-replace the lockee(s):
+    #   twoIndependentSyncBlocks -> both lockees elided + scalarized (disjoint regions, C.3a).
+    #   twoSyncBlocksSameLockee  -> the SAME lockee elided across two disjoint-in-time regions
+    #                               that share one slot/depth/anchor (C.3a per-region id).
+    #   nestedSyncBlocks         -> BOTH the nested outer and inner lockees are elided and
+    #                               scalarized (C.3b Tier 2: the inner monitorenter null-throw
+    #                               is a depth-1 safepoint inside the outer region; the driver
+    #                               group-commits the nested pair and binds each eliminated
+    #                               MonitorValue to its owner at its own monitor depth).
+    if grep -E "YuhuLockElision: [^ ]*${m}[^ ]*  elided a confined monitor lock and scalarized" "$LOG8" | grep -q .; then
+        echo "PASS: ${m}() locks elided + scalarized (C.3a / C.3b-Tier2 fired)"
+        # For the nested shape, also require that neither lock fell back to retained.
+        if [ "$m" = "nestedSyncBlocks" ] &&
+               grep -E "YuhuLockElision: [^ ]*${m}[^ ]*  retained the lock" "$LOG8" | grep -q .; then
+            echo "FAIL: ${m}() also printed a retained-lock line -- Tier 2 left a nested lock"
             grep -E "YuhuLockElision: [^ ]*${m}" "$LOG8" | head -3
-            show_verdicts "$m" "$LOG8"
             overall_rc=1
         fi
     else
-        if grep -E "YuhuLockElision: [^ ]*${m}[^ ]*  retained the lock" "$LOG8" | grep -q .; then
-            echo "PASS: ${m}() outer nested lock retained (C.3b gap intact)"
-        else
-            echo "NOTE: ${m}() printed no retained-lock line; inspect the elision trace"
-            grep -E "YuhuLockElision: [^ ]*${m}" "$LOG8" | head -3
-        fi
+        echo "FAIL: ${m}() locks were NOT elided/scalarized -- C.3a/C.3b-Tier2 did not fire:"
+        grep -E "YuhuLockElision: [^ ]*${m}" "$LOG8" | head -3
+        show_verdicts "$m" "$LOG8"
+        overall_rc=1
     fi
 done
 
