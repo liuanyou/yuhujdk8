@@ -46,10 +46,19 @@
   product(intx, YuhuMaxInlineLevel, 2,                                       \
           "Maximum depth of nested method inlining when using Yuhu")         \
                                                                               \
-  product(intx, YuhuInlineHotSiteThreshold, 1000,                           \
-          "Executions recorded at a call site (or in the callee) below which "\
-          "the optimized tier keeps the call as a real call instead of "       \
-          "inlining it")                                                      \
+  product(intx, YuhuHotInlineSize, 325,                                      \
+          "Maximum bytecode size of methods to inline at hot call sites "      \
+          "(analogous to C2's FreqInlineSize)")                                \
+                                                                              \
+  product(intx, YuhuInlineHotRatio, 10,                                      \
+          "A call site is considered hot when executions at the site per "     \
+          "caller invocation reaches this ratio; hot sites relax the inline "  \
+          "size limit to YuhuHotInlineSize and devirtualize the callee")       \
+                                                                              \
+  product(intx, YuhuInlineHotReceiverPercent, 50,                            \
+          "Minimum percentage of total site executions attributed to the "     \
+          "dominant receiver type before profile-driven devirtualization "     \
+          "is attempted (analogous to C2's TypeProfileMajorReceiverPercent)")  \
                                                                               \
   develop(bool, YuhuTraceInlining, false,                                    \
           "Trace inlining decisions during compilation")                     \

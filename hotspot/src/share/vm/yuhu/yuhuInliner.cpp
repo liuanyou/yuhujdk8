@@ -501,7 +501,10 @@ bool YuhuInliner::may_inline_initializer(ciMethod* m) {
 }
 
 // Quick checks so we can bail out before doing too much
-bool YuhuInliner::may_be_inlinable(ciMethod *target, bool allow_exception_handlers, bool allow_monitors) {
+bool YuhuInliner::may_be_inlinable(ciMethod *target, bool allow_exception_handlers, bool allow_monitors, int max_inline_size) {
+  // Resolve the effective size cap: callers pass -1 to mean "use default";
+  // the planner passes YuhuHotInlineSize for hot sites.
+  const int effective_max_size = (max_inline_size > 0) ? max_inline_size : YuhuMaxInlineSize;
   // Guard against triggering constant-pool resolution on a klass that
   // has been loaded but not yet linked.  Downstream, both Path A's
   // YuhuInlineBlock::emit_IR and Path B's is_llvm_inlineable eventually
@@ -531,7 +534,7 @@ bool YuhuInliner::may_be_inlinable(ciMethod *target, bool allow_exception_handle
     return false;
 
   // Don't inline anything huge
-  if (target->code_size() > YuhuMaxInlineSize)
+  if (target->code_size() > effective_max_size)
     return false;
 
   // Monitors aren't allowed without a frame to put them in.
@@ -572,7 +575,7 @@ bool YuhuInliner::may_be_inlinable(ciMethod *target, bool allow_exception_handle
 
   // Constructors and Object.<init>: M3-pre+ (C2-style broad inlining)
   // admits any non-finalizable <init> that also survives the general
-  // gates above (code_size <= YuhuMaxInlineSize, no jsrs, holder
+  // gates above (code_size <= effective_max_size, no jsrs, holder
   // linked, not native, not abstract, and Path B's allow_monitors /
   // allow_exception_handlers policy for synchronized / try-catch
   // constructors).  Escape correctness for shapes outside the confined
@@ -743,9 +746,10 @@ bool YuhuInliner::may_be_inlinable(ciMethod *target, bool allow_exception_handle
 //      -XX:+DeoptimizeALot -XX:+TraceDeoptimization: the trace lists the
 //      callee at its own bci with the caller at the invoke bci as its
 //      sender, both unpacked from one nmethod.
-bool YuhuInliner::is_llvm_inlineable(ciMethod *target, ciKlass *guard_klass) {
+bool YuhuInliner::is_llvm_inlineable(ciMethod *target, ciKlass *guard_klass, int max_inline_size) {
   if (!may_be_inlinable(target, /* allow_exception_handlers = */ true,
-                             /* allow_monitors = */ true))
+                             /* allow_monitors = */ true,
+                             /* max_inline_size = */ max_inline_size))
     return false;
 
   ciTypeFlow* flow = target->get_flow_analysis();

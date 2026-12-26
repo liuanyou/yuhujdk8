@@ -41,6 +41,7 @@
 #include "yuhu/yuhuConstant.hpp"
 #include "yuhu/yuhuDebugInformationRecorder.hpp"
 #include "yuhu/yuhuFunction.hpp"
+#include "yuhu/yuhuInlinePlanner.hpp"
 #include "yuhu/yuhuInlineTree.hpp"
 #include "yuhu/yuhuInliner.hpp"
 #include "yuhu/yuhuState.hpp"
@@ -1981,7 +1982,31 @@ void YuhuTopLevelBlock::do_call() {
     }
     
     if (child_inline_node != NULL) {
-        assert(call_method == child_inline_node->method(), "dest method should match");
+        // Design-1 fix: when CHA (improve_virtual_call) resolved a different
+        // concrete target than what the pre-pass planner recorded (which used
+        // the declared CP method), re-plan the CHA target's subtree so depth-2+
+        // nested calls inside the concrete method are also inlined.
+        if (call_method != child_inline_node->method()) {
+          if (YuhuTraceInlining) {
+            tty->print_cr("[Yuhu] CHA target mismatch at bci %d: planner=%s cha=%s",
+                          bci(),
+                          child_inline_node->method()->name()->as_utf8(),
+                          call_method->name()->as_utf8());
+          }
+          // Check the CHA target is inlineable with the hot-site size budget.
+          if (YuhuInliner::is_llvm_inlineable(call_method, NULL, YuhuHotInlineSize)) {
+            int depth = child_inline_node->inline_depth();
+            YuhuInlineNode* parent = child_inline_node->parent();
+            child_inline_node = new YuhuInlineNode(call_method, bci(), depth, parent);
+            // Walk the new target's bytecodes to discover nested inlining opportunities.
+            YuhuInlinePlanner::replan_node(func->inline_tree(), child_inline_node, depth);
+          } else {
+            child_inline_node = NULL;
+          }
+        }
+    }
+
+    if (child_inline_node != NULL) {
       // This BCI is marked for inlining in the inline tree
       if (YuhuTraceInlining) {
         tty->print_cr("[Yuhu] Inlining %s at bci %d (depth %d)",

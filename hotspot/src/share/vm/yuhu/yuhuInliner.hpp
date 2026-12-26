@@ -71,7 +71,8 @@ class YuhuInliner : public AllStatic {
   // across the inline boundary.
   static bool may_be_inlinable(ciMethod* target,
                                bool allow_exception_handlers = false,
-                               bool allow_monitors = false);
+                               bool allow_monitors = false,
+                               int max_inline_size = -1);
 
   // Eligibility check for the LLVM-IR inlining path (Path B).  Yuhu
   // offers two inliners at each call site: Path A (the bytecode inliner,
@@ -115,7 +116,8 @@ class YuhuInliner : public AllStatic {
   // the inline tree records the devirtualized child for guard emission in
   // YuhuTopLevelBlock::do_call.  Defaulted to null so all existing callers
   // keep the needs_path_b behaviour.
-  static bool is_llvm_inlineable(ciMethod* target, ciKlass* guard_klass = NULL);
+  static bool is_llvm_inlineable(ciMethod* target, ciKlass* guard_klass = NULL,
+                                  int max_inline_size = -1);
 
   // M3-pre (escape analysis): can an instance initializer be trusted never
   // to leak its receiver?  Returns true if the method is a non-finalizable

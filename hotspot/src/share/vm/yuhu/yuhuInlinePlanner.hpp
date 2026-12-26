@@ -43,6 +43,16 @@ class YuhuInlinePlanner : public StackObj {
     return tree;
   }
 
+  // Re-plan inlining for a node discovered at IR-generation time when CHA
+  // resolved a different target than the pre-pass planner recorded.  Walks
+  // the node's bytecodes with the same eligibility and size logic so nested
+  // calls (depth-2+) are available for recursive Path B inlining.
+  static void replan_node(YuhuInlineTree* tree, YuhuInlineNode* node, int depth) {
+    if (tree == NULL || !tree->llvm_inline_allowed()) return;
+    YuhuInlinePlanner planner(tree);
+    planner.walk_bytecodes(node, depth);
+  }
+
  private:
   YuhuInlineTree* _tree;
   int _max_inline_depth;
@@ -104,11 +114,16 @@ class YuhuInlinePlanner : public StackObj {
         }
 
         if (will_link && target != NULL) {
+          // Compute site hotness and select the effective inline-size cap
+          // (analogous to C2: hot sites relax MaxInlineSize → FreqInlineSize).
+          bool hot = is_hot_site(method, bci);
+          int effective_max_size = hot ? YuhuHotInlineSize : YuhuMaxInlineSize;
+
           // Check if we should inline this method.  Pass guard_klass so a
           // devirtualized-but-straight-line callee (needs_path_b false) is
           // still claimed by Path B and recorded in the inline tree; its
           // node carries guard_klass for do_call's receiver-klass guard.
-          if (should_inline(method, target, current_depth, bci) && YuhuInliner::is_llvm_inlineable(target, guard_klass)) {
+          if (should_inline(method, target, current_depth, bci) && YuhuInliner::is_llvm_inlineable(target, guard_klass, effective_max_size)) {
 
             // Create a new inline node for this method
             YuhuInlineNode* child = (guard_klass != NULL)
@@ -132,46 +147,38 @@ class YuhuInlinePlanner : public StackObj {
            bc == Bytecodes::_invokeinterface;
   }
 
-  // Decide whether to inline a method.
+  // Decide whether to inline a method based on depth budget.
   //
-  // Increment 1 (profile-driven): at the optimized tier, use the caller's
-  // MethodData to skip cold call sites and cold callees.  The fast tier and any
-  // compilation without a usable profile keep the previous "accept every
-  // depth-eligible callee" behaviour, so nothing regresses when MDO data is
-  // absent and level 5 is untouched.
+  // The old version used an absolute count (YuhuInlineHotSiteThreshold) to
+  // reject cold callees.  That is replaced by a size-tiered approach analogous
+  // to C2: the walk_bytecodes loop computes hotness via call-site frequency
+  // ratio and selects the effective inline-size cap (YuhuMaxInlineSize for
+  // normal, YuhuHotInlineSize for hot); is_llvm_inlineable enforces size.
+  // Small methods (<= YuhuMaxInlineSize=32) are always worth inlining regardless
+  // of frequency; larger methods are inlined only at hot sites.
   bool should_inline(ciMethod* caller, ciMethod* target, int current_depth, int bci) {
-    // Depth budget (unchanged).
+    // Depth budget.
     if (current_depth + 1 >= _max_inline_depth) {
       return false;
     }
+    return true;
+  }
 
+  // Returns true when the invoke site at (caller, bci) is "hot": the site
+  // fires at least YuhuInlineHotRatio times per invocation of the caller
+  // (analogous to C2's InlineFrequencyRatio=20 check).
+  bool is_hot_site(ciMethod* caller, int bci) {
     if (CURRENT_ENV == NULL || CURRENT_ENV->comp_level() != CompLevel_yuhu_optimized) {
-      return true;   // fast tier / no env -> static behaviour
-    }
-
-    // (a) Call-site frequency from the caller's profile at this invoke bci.
-    int site_count = call_site_count(caller, bci);
-
-    // (b) Callee frequency: how often the target itself has executed.  An
-    //     immature or missing MDO reads as -1 ("unknown").  method_data_or_null()
-    //     already snapshots the data under VM_ENTRY_MARK, so we must NOT call
-    //     load_data() again here -- it re-translates receiver types via
-    //     ciEnv::get_klass, which asserts IS_IN_VM and aborts this native thread.
-    int callee_count = -1;
-    ciMethodData* callee_mdo = target->method_data_or_null();
-    if (callee_mdo != NULL && callee_mdo->is_mature()) {
-      callee_count = callee_mdo->invocation_count() + callee_mdo->backedge_count();
-    }
-
-    // Reject only when there is positive evidence that BOTH the site and the
-    // callee are cold; an unknown (-1) side never vetoes the inline.
-    if (site_count >= 0 && callee_count >= 0 &&
-        site_count < YuhuInlineHotSiteThreshold &&
-        callee_count < YuhuInlineHotSiteThreshold) {
       return false;
     }
-
-    return true;
+    int site_count = call_site_count(caller, bci);
+    if (site_count <= 0) return false;
+    int inv_count = caller->interpreter_invocation_count();
+    if (inv_count <= 0) return false;
+    if ((site_count / inv_count) >= (int)YuhuInlineHotRatio) {
+        return true;
+    }
+    return false;
   }
 
   // Execution count recorded at invoke bci in the caller's MethodData, or -1
@@ -247,14 +254,20 @@ class YuhuInlinePlanner : public StackObj {
       return NULL;
     }
 
-    // Monomorphic test: exactly one non-null receiver row, above the hot
-    // site threshold.
+    // Monomorphic test: the dominant receiver must account for at least
+    // YuhuInlineHotReceiverPercent of total site executions (analogous to
+    // C2's TypeProfileMajorReceiverPercent=90 check).
     ciKlass* recv0 = vcd->receiver(0);
     if (recv0 == NULL || !recv0->is_instance_klass()) {
       return NULL;
     }
-    if ((int)vcd->receiver_count(0) < (int)YuhuInlineHotSiteThreshold) {
-      return NULL;
+    {
+      uint site_total = vcd->count();
+      int recv_cnt = (int)vcd->receiver_count(0);
+      if (site_total == 0 ||
+          (int)(recv_cnt * 100 / site_total) < (int)YuhuInlineHotReceiverPercent) {
+        return NULL;
+      }
     }
     const uint rows = vcd->row_limit();
     for (uint i = 1; i < rows; i++) {
