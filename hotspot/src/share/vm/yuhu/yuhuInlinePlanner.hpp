@@ -18,6 +18,8 @@
 #include "yuhu/yuhuInliner.hpp"
 #include "yuhu/yuhuCompiler.hpp"
 #include "yuhu/yuhu_globals.hpp"
+#include "utilities/ostream.hpp"          // tty (devirtualization / inline-site trace sink)
+#include "memory/resourceArea.hpp"        // ResourceMark (as_utf8 -> as_C_string -> NEW_RESOURCE_ARRAY)
 
 // Planner for inlining decisions - does a pre-pass before IR generation
 class YuhuInlinePlanner : public StackObj {
@@ -133,6 +135,16 @@ class YuhuInlinePlanner : public StackObj {
             
             // Recursively walk the inlined method's bytecodes
             walk_bytecodes(child, current_depth + 1);
+          } else if (devirt_trace_on(target)) {
+            // Site targeted an iterator-family callee but was NOT recorded in
+            // the inline tree.  Reports whether devirt produced a concrete
+            // target (guard=1) or the site stayed abstract (guard=0), plus the
+            // hotness/size decision that rejected it -- subsumes is_hot_site.
+            ResourceMark rm;   // as_utf8 allocates; scope it so the buffer is freed here
+            tty->print_cr("[Yuhu][inline] %s.%s bci=%d -> NOT-INLINED target=%s.%s depth=%d guard=%d hot=%d size_cap=%d",
+                          method->holder()->name()->as_utf8(), method->name()->as_utf8(), bci,
+                          target->holder()->name()->as_utf8(), target->name()->as_utf8(),
+                          current_depth, guard_klass != NULL ? 1 : 0, hot ? 1 : 0, effective_max_size);
           }
         }
       }
@@ -187,6 +199,16 @@ class YuhuInlinePlanner : public StackObj {
   // so as_CounterData() reads the shared count cell without a sibling cast.
   // method_data_or_null() has already loaded the snapshot in VM state; reading
   // the copied data below is plain memory access and safe on this native thread.
+  //
+  // NOTE: for a virtual/interface invoke the aggregate CounterData::count() is
+  // NOT the site total -- the interpreter only bumps it on the polymorphic-overflow
+  // (and null-receiver) path, leaving it 0 for a strictly monomorphic site (see the
+  // Dominance-test comment in virtual_call_target and record_klass_in_profile_helper
+  // in yuhu_macroAssembler_aarch64.cpp).  So, exactly like ciMethod::call_profile_at_bci,
+  // add the per-receiver-row counts.  Without this is_hot_site() saw site_count==0
+  // for every monomorphic interface loop, so YuhuInlineHotRatio never fired and the
+  // YuhuHotInlineSize relaxation stayed dead -- 66-byte callees (ArrayList$Itr.next)
+  // were capped at YuhuMaxInlineSize=32 and never inlined.
   int call_site_count(ciMethod* caller, int bci) {
     ciMethodData* caller_mdo = caller->method_data_or_null();
     if (caller_mdo == NULL) {
@@ -199,7 +221,52 @@ class YuhuInlinePlanner : public StackObj {
     if (data == NULL || !data->is_CounterData()) {
       return -1;
     }
-    return (int)data->as_CounterData()->count();
+    uint total = data->as_CounterData()->count();
+    if (data->is_ReceiverTypeData()) {
+      // ci-layer view: the snapshot cells hold ciKlass* pointers, so the rows
+      // must be read through ciReceiverTypeData (which overrides receiver()
+      // without the VM-layer "recv->is_klass()" assert).  Casting to the VM
+      // ReceiverTypeData here fired that assert on every live receiver row
+      // and crashed the assert-report oop printer (hs_err pid 87665).  Same
+      // idiom as ciMethod::call_profile_at_bci.
+      ciReceiverTypeData* rtd = (ciReceiverTypeData*)data->as_ReceiverTypeData();
+      for (uint i = 0; i < rtd->row_limit(); i++) {
+        if (rtd->receiver(i) != NULL) {
+          total += rtd->receiver_count(i);
+        }
+      }
+    }
+    return (int)total;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Devirtualization / inline-site diagnostics.
+  //
+  // -XX:+YuhuTraceInlining normally only reports successful inlines plus the
+  // Path-2 CHA-mismatch line, so a site that virtual_call_target REJECTS leaves
+  // no trace -- the log can prove "next() was not inlined" but cannot say WHY.
+  // These helpers add a reason line per rejection so a production run can be
+  // attributed.  To keep the log readable on a big app (millions of invoke
+  // sites) they filter to a small iterator-family callee-name allowlist; widen
+  // or drop the name test to trace every site.
+  static bool devirt_trace_on(ciMethod* dest) {
+    if (!YuhuTraceInlining) return false;
+    if (dest == NULL || dest->name() == NULL) return false;
+    ResourceMark rm;   // as_utf8 -> as_C_string allocates from the resource area
+    const char* n = dest->name()->as_utf8();
+    return strcmp(n, "next") == 0 || strcmp(n, "hasNext") == 0 ||
+           strcmp(n, "iterator") == 0 || strcmp(n, "checkForComodification") == 0 ||
+           strcmp(n, "tryAdvance") == 0 || strcmp(n, "forEach") == 0 ||
+           strcmp(n, "forEachRemaining") == 0;
+  }
+
+  // Compact REJECT/SUCCESS line carrying a static reason literal.
+  void trace_devirt(ciMethod* caller, int bci, ciMethod* dest, const char* reason) {
+    if (!devirt_trace_on(dest)) return;
+    ResourceMark rm;   // scope the as_utf8 buffers used by the print below
+    tty->print_cr("[Yuhu][devirt] %s.%s bci=%d -> %s.%s : %s",
+                  caller->holder()->name()->as_utf8(), caller->name()->as_utf8(), bci,
+                  dest->holder()->name()->as_utf8(), dest->name()->as_utf8(), reason);
   }
 
   // Increment 2: profile-driven devirtualization lookup.
@@ -227,23 +294,30 @@ class YuhuInlinePlanner : public StackObj {
   ciMethod* virtual_call_target(ciMethod* caller, int bci, ciMethod* dest_method,
                                  ciKlass** out_guard_klass) {
     if (!YuhuDevirtualize) {
+      trace_devirt(caller, bci, dest_method, "REJECT flag-off (YuhuDevirtualize=false)");
       return NULL;
     }
     *out_guard_klass = NULL;
     if (CURRENT_ENV == NULL || CURRENT_ENV->comp_level() != CompLevel_yuhu_optimized) {
+      trace_devirt(caller, bci, dest_method, "REJECT not-tier6-optimized");
       return NULL;
     }
     // Private / final / static targets are already direct; nothing to gain.
     if (dest_method->can_be_statically_bound()) {
+      trace_devirt(caller, bci, dest_method, "REJECT statically-bound (nothing to devirt)");
       return NULL;
     }
 
     ciMethodData* caller_mdo = caller->method_data_or_null();
     if (caller_mdo == NULL || !caller_mdo->is_mature()) {
+      trace_devirt(caller, bci, dest_method,
+                   caller_mdo == NULL ? "REJECT caller-mdo-NULL" : "REJECT caller-mdo-immature");
       return NULL;
     }
     ciProfileData* data = caller_mdo->bci_to_data(bci);
     if (data == NULL || !data->is_VirtualCallData()) {
+      trace_devirt(caller, bci, dest_method,
+                   data == NULL ? "REJECT no-data-at-bci" : "REJECT not-VirtualCallData");
       return NULL;
     }
     // ciProfileData is a typedef of ProfileData; cast the same way
@@ -251,28 +325,62 @@ class YuhuInlinePlanner : public StackObj {
     // returning ciKlass* rather than the VM Klass*.
     ciVirtualCallData* vcd = (ciVirtualCallData*) data->as_VirtualCallData();
     if (vcd == NULL) {
+      trace_devirt(caller, bci, dest_method, "REJECT vcd-cast-null");
       return NULL;
     }
 
-    // Monomorphic test: the dominant receiver must account for at least
-    // YuhuInlineHotReceiverPercent of total site executions (analogous to
+    // Dominance test: the row-0 receiver must account for at least
+    // YuhuInlineHotReceiverPercent of the site's executions (analogous to
     // C2's TypeProfileMajorReceiverPercent=90 check).
+    //
+    // The aggregate CounterData::count() is NOT the call-site total.  The
+    // interpreter's record_klass_in_profile_helper (yuhu_macroAssembler_aarch64.cpp,
+    // mirroring stock interp_masm_aarch64.cpp) bumps that aggregate ONLY on the
+    // polymorphic-overflow path ("Increment total counter to indicate polymorphic
+    // case") or for a null receiver; on a normal receiver match or a fresh-row
+    // insert it leaves the aggregate at 0 and only increments receiver_count(row).
+    // So count()==0 means a strictly monomorphic site -- the best devirt target --
+    // and using the raw aggregate as the denominator (or rejecting count()==0)
+    // rejected exactly the sites we want.  Reconstruct the true total the same way
+    // ciMethod::call_profile_at_bci does:  total = count() + sum(receiver_count(i)).
     ciKlass* recv0 = vcd->receiver(0);
     if (recv0 == NULL || !recv0->is_instance_klass()) {
+      trace_devirt(caller, bci, dest_method, "REJECT no-receiver-row0 (interface site unprofiled)");
       return NULL;
     }
+    const uint rows = vcd->row_limit();
     {
-      uint site_total = vcd->count();
+      uint receivers_total = 0;
+      for (uint i = 0; i < rows; i++) {
+        if (vcd->receiver(i) != NULL) {
+          receivers_total += vcd->receiver_count(i);
+        }
+      }
+      uint site_total = vcd->count() + receivers_total;   // C2-style normalization
       int recv_cnt = (int)vcd->receiver_count(0);
       if (site_total == 0 ||
           (int)(recv_cnt * 100 / site_total) < (int)YuhuInlineHotReceiverPercent) {
+        if (devirt_trace_on(dest_method)) {
+          int pct = (site_total == 0) ? 0 : (recv_cnt * 100 / (int)site_total);
+          ResourceMark rm;   // scope the as_utf8 buffers used by the print below
+          tty->print_cr("[Yuhu][devirt] %s.%s bci=%d -> %s.%s : REJECT receiver-pct %d%% (row0_count=%d site_total=%u [overflow=%u rows_sum=%u]) < YuhuInlineHotReceiverPercent=%d",
+                        caller->holder()->name()->as_utf8(), caller->name()->as_utf8(), bci,
+                        dest_method->holder()->name()->as_utf8(), dest_method->name()->as_utf8(),
+                        pct, recv_cnt, site_total, vcd->count(), receivers_total,
+                        (int)YuhuInlineHotReceiverPercent);
+        }
         return NULL;
       }
     }
-    const uint rows = vcd->row_limit();
     for (uint i = 1; i < rows; i++) {
-      if (vcd->receiver(i) != NULL) {
-        return NULL;   // polymorphic
+      if (vcd->receiver(i) != NULL) {   // polymorphic
+        if (devirt_trace_on(dest_method)) {
+          ResourceMark rm;   // scope the as_utf8 buffers used by the print below
+          tty->print_cr("[Yuhu][devirt] %s.%s bci=%d -> %s.%s : REJECT polymorphic (second receiver row %u non-null)",
+                        caller->holder()->name()->as_utf8(), caller->name()->as_utf8(), bci,
+                        dest_method->holder()->name()->as_utf8(), dest_method->name()->as_utf8(), i);
+        }
+        return NULL;
       }
     }
 
@@ -283,14 +391,23 @@ class YuhuInlinePlanner : public StackObj {
     ciMethod* concrete = dest_method->find_monomorphic_target(
         caller->holder(), actual, actual);
     if (concrete == NULL || concrete->is_abstract()) {
+      trace_devirt(caller, bci, dest_method, "REJECT cha-no-concrete");
       return NULL;
     }
     // If CHA already yields the same target as the CP entry, there's nothing
     // to substitute.
     if (concrete == dest_method) {
+      trace_devirt(caller, bci, dest_method, "REJECT concrete==dest (nothing to substitute)");
       return NULL;
     }
     *out_guard_klass = actual;
+    if (devirt_trace_on(dest_method)) {
+      ResourceMark rm;   // scope the as_utf8 buffers used by the print below
+      tty->print_cr("[Yuhu][devirt] %s.%s bci=%d -> DEVIRT OK concrete=%s.%s recv_klass=%s",
+                    caller->holder()->name()->as_utf8(), caller->name()->as_utf8(), bci,
+                    concrete->holder()->name()->as_utf8(), concrete->name()->as_utf8(),
+                    actual->name()->as_utf8());
+    }
     return concrete;
   }
 };
