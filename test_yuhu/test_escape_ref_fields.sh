@@ -199,6 +199,13 @@ COMMON_YUHU_FLAGS=(
     -XX:+UnlockExperimentalVMOptions
     -XX:+YuhuLLVMInlining
     -XX:+YuhuTraceScalarReplacement
+    # The default YuhuMaxInlineLevel=2 leaves the return-slot factory's nested <init> as a
+    # residual !yuhu.init_confined call (measured method -> newHolder -> PrimHolder.<init> is
+    # depth 2), which isSROAPromotable rejects because a live call takes the receiver -- that
+    # would make factoryReturnConfined NoEscape but NOT scalar-replaced.  Raising the cap lets
+    # newHolder AND its initializer inline into the caller, which is the confined-handoff shape
+    # the FollowedReload crossing + step 1b forwarding are meant to exercise.
+    -XX:YuhuMaxInlineLevel=6
 )
 
 # ---------------------------------------------------------------------------
@@ -257,7 +264,20 @@ VOL_METHOD=volatilePrimFieldRead
 # Exercised under +YuhuLockElision in scenario 8; collected with the corpus so their IR
 # does not leak and their barrier regions count toward the S1 coverage checks.
 SYNC_METHODS="twoIndependentSyncBlocks twoSyncBlocksSameLockee nestedSyncBlocks"
-ALL_METHODS="$CTRL $REF_METHODS $VOL_METHOD $SYNC_METHODS"
+# Return-slot / frame-handoff fixtures (the callee-allocates-and-returns factory idiom, the
+# shape the FollowedReload crossing in classifyAllocation exists for):
+#   factoryReturnConfined  -> an inlined factory (newHolder) allocates and returns through the
+#                             per-scope return slot; the caller reloads and only READS fields,
+#                             so the crossed reload stays confined -> NoEscape + scalarized,
+#                             with the trace carrying the ", via frame handoff" marker.
+#   factoryReturnPublished -> same handoff, but the reloaded value reaches a FOREIGN STORE, so
+#                             the escape is on the far side of the followed reload ->
+#                             GlobalEscape, never scalarized (main() reads the published holder
+#                             back through SINK_HOLDER.payload as the semantic proof).
+FACTORY_CONFINED=factoryReturnConfined
+FACTORY_ESCAPING="factoryReturnPublished"
+RETURN_SLOT_METHODS="$FACTORY_CONFINED $FACTORY_ESCAPING"
+ALL_METHODS="$CTRL $REF_METHODS $VOL_METHOD $SYNC_METHODS $RETURN_SLOT_METHODS"
 
 ir_glob_for() {
     local m="$1"
@@ -493,6 +513,17 @@ for m in $ALL_METHODS; do
     elif [ "$m" = "selfRefFieldStore" ] && [ "$REGION_IDS_PRESENT" -ne 1 ]; then
         echo "NOTE: selfRefFieldStore() graded GlobalEscape on this image (needs the region stamp):"
         show_verdicts "$m" "$LOG4"
+    elif [ "$m" = "$FACTORY_ESCAPING" ]; then
+        # The publishing handoff is the deliberate escape: the reloaded holder reaches a
+        # foreign store, so it must NOT be classified NoEscape (that would mean the followed
+        # reload silently dropped the far-side escape).  Confined stays under the PASS branch.
+        if grep -qE "EscRefFieldTest::${m}[^ ]* +alloc size=.*-> GlobalEscape" "$LOG4"; then
+            echo "PASS: ${m}() graded GlobalEscape across the return-slot handoff (expected)"
+        else
+            echo "FAIL: ${m}() not graded GlobalEscape (a foreign store of a reloaded value must escape):"
+            show_verdicts "$m" "$LOG4"
+            overall_rc=1
+        fi
     else
         echo "FAIL: ${m}() allocation not classified NoEscape:"
         show_verdicts "$m" "$LOG4"
@@ -908,6 +939,43 @@ else
     show_verdicts "$CO_FOLD_PRIMITIVE" "$LOG5"
     overall_rc=1
 fi
+
+# Return-slot / frame-handoff pair (asserts the crossing scalarReplace step 1b forwards).
+# confined -> accepted: "scalar-replaced, via frame handoff" (FollowedReload true, reload
+# forwarded to the stack alloca) plus its step dumps are present;
+# escaping -> refused: GlobalEscape, no step dumps, RS4GC keeps the heap allocation.
+if grep -E "EscRefFieldTest::${FACTORY_CONFINED}[^ ]* +alloc size=.*-> NoEscape" "$LOG5" |
+       grep -q "scalar-replaced, via frame handoff"; then
+    echo "PASS: ${FACTORY_CONFINED}() scalarized via the return-slot handoff (FollowedReload)"
+else
+    echo "FAIL: ${FACTORY_CONFINED}() not scalarized ', via frame handoff':"
+    show_verdicts "$FACTORY_CONFINED" "$LOG5"
+    overall_rc=1
+fi
+fc_steps="$(find "$IR5_DIR" -name "${FACTORY_CONFINED}__*yuhu_ir_scalar_*" 2>/dev/null | wc -l | tr -d ' ')"
+if [ "${fc_steps:-0}" -ge 1 ]; then
+    echo "PASS: ${FACTORY_CONFINED}() has scalar step dumps (transform ran on the handoff)"
+else
+    echo "FAIL: no ${FACTORY_CONFINED}() scalar step dumps"
+    overall_rc=1
+fi
+for m in $FACTORY_ESCAPING; do
+    if grep -E "EscRefFieldTest::${m}[^ ]* +alloc size=.*GlobalEscape" "$LOG5" |
+           grep -qE "stored as a value into foreign memory|passed as a call argument"; then
+        echo "PASS: ${m}() GlobalEscape across the followed reload (candidate refused)"
+    else
+        echo "FAIL: ${m}() not graded a foreign-store/call escape:"
+        show_verdicts "$m" "$LOG5"
+        overall_rc=1
+    fi
+    steps="$(find "$IR5_DIR" -name "${m}__*yuhu_ir_scalar_*" 2>/dev/null | wc -l | tr -d ' ')"
+    if [ "${steps:-0}" -eq 0 ]; then
+        echo "PASS: ${m}() has no scalar step dumps (escape refused the candidate)"
+    else
+        echo "FAIL: ${m}() was scalarized although the reloaded value escapes ($steps dumps)"
+        overall_rc=1
+    fi
+done
 
 # The semantic backstop lives in the fixture: refReadPublishedToHeap stores a
 # never-written reference field into SINK.payload, and main() fails if that field

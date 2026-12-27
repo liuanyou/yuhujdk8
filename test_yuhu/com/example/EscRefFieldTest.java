@@ -122,6 +122,24 @@ package com.example;
  *                            recursion count), so the oracle pins bit-identical output
  *                            across the flags-off, +YuhuLockElision and DeoptimizeALot
  *                            arms.
+ *   factoryReturnConfined  -> NoEscape, primitive-only, SCALAR-REPLACED.  The return-slot
+ *                            (frame-handoff) counterpart of primitiveOnlyControl: the
+ *                            allocation lives in an inlined factory (newHolder) whose result
+ *                            the caller reloads from the per-scope return slot rather than
+ *                            through SSA, so the trace must carry the FollowedReload marker
+ *                            ", via frame handoff".  The caller only reads the reloaded
+ *                            holder's primitive fields, so the crossing stays confined.
+ *   factoryReturnPublished -> GlobalEscape.  Same return-slot handoff, but the caller then
+ *                            STORES the reloaded holder into a foreign heap field, so the
+ *                            escape is on the far side of the followed reload and the object
+ *                            must keep its real heap body ("stored as a value into foreign
+ *                            memory"); a build that scalarized the handoff would nullify the
+ *                            slot main() reads back through SINK_HOLDER.payload.
+ *   iteratorNextConfined   -> NoEscape, primitive-only, SCALAR-REPLACED.  The iterator.next
+ *                            shape: a fresh element is allocated and returned from a helper
+ *                            INSIDE the loop (one return-slot handoff per iteration, not a
+ *                            single loop-invariant holder) and the caller reloads it and only
+ *                            reads its primitive fields, so each hop stays confined.
  *
  * Fixture constraints that keep the verdicts meaningful:
  *   - Every holder is a plain (non-finalizable) class with a default ctor, so
@@ -164,6 +182,9 @@ public class EscRefFieldTest {
     static final int HBASE = 42;
     static final Object PAYLOAD = new Object();
     static final Sink SINK = new Sink();
+    // A second sink for factoryReturnPublished: it hands a return-slot reload out to a
+    // foreign heap field without clobbering the null invariant main() checks on SINK.payload.
+    static final Sink SINK_HOLDER = new Sink();
 
     /**
      * (1) Positive control.  No reference field anywhere: must still be
@@ -867,6 +888,207 @@ public class EscRefFieldTest {
         return acc + ha1 + ha2;
     }
 
+    // ---------------------------------------------------------------------
+    // Return-slot / frame-handoff fixtures: the `B b = factory(); b.readField()`
+    // idiom.  A tiny factory (newHolder) allocates and returns an object; once it is
+    // inlined through Path B the result is written to the per-scope return slot
+    // (YuhuTopLevelBlock::handle_return) and reloaded by the caller, so the anchor reaches
+    // the caller as a `store %return_slot` / `load %return_slot` pair instead of through
+    // SSA.  classifyAllocation crosses that hop (Out_Handoff.FollowedReload,
+    // yuhuEscapeAnalysis.cpp:1019-1081) and scalarReplace step 1b forwards the reload to the
+    // stack object.  These two fixtures are the return-slot counterparts of
+    // primitiveOnlyControl / refReadPublishedToHeap above: the confined one must still
+    // scalarize (the marker is ", via frame handoff"), the publishing one must be graded
+    // GlobalEscape across the followed reload and keep its heap body.
+    // ---------------------------------------------------------------------
+
+    /** Factory whose `new` is handed back to the caller through the return slot. */
+    static PrimHolder newHolder(int x) {
+        PrimHolder h = new PrimHolder();
+        h.a = x;
+        h.b = x + 17L;
+        return h;
+    }
+
+    /**
+     * (12) The confined return-slot handoff.  The caller takes the object newHolder
+     * allocated and returned and only ever READS its primitive fields, so nothing on the
+     * far side of the reload escapes: the followed reload stays confined and the object is
+     * scalar-replaced, with the handoff recorded as
+     * "(primitive-only, scalar-replaced, via frame handoff)".  The arithmetic mirrors
+     * primitiveOnlyControl, so the oracle is the same shape -- only the construction moved
+     * behind a return slot (note newHolder sets b from the SAME x = N ^ HBASE, unlike
+     * primitiveOnlyControl's b = N + 17L, so the oracle uses (N ^ HBASE) + 17L).
+     */
+    static long factoryReturnConfined(int N) {
+        PrimHolder h = newHolder(N ^ HBASE);   // inlinee allocates, returns via %return_slot
+
+        long acc = h.b;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ h.a) + h.b;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + h.a;
+    }
+
+    static long factoryReturnConfinedOracle(int N) {
+        int ha = N ^ HBASE;
+        long hb = (N ^ HBASE) + 17L;
+
+        long acc = hb;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ ha) + hb;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + ha;
+    }
+
+    /**
+     * (13) The reloaded value escapes through a foreign store: after newHolder hands the
+     * object back through the return slot, the caller stores it into a static heap field.
+     * The escape is on the FAR side of the followed reload, so this is the negative half of
+     * the same crossing -- the object must be graded GlobalEscape ("stored as a value into
+     * foreign memory") and keep its real heap body.  main() reads the published object back
+     * through SINK_HOLDER.payload (guarded by an instanceof so a mis-scalarized null fails
+     * rather than crashing), which is the semantic proof that the handoff was not nullified.
+     */
+    static long factoryReturnPublished(int N) {
+        PrimHolder h = newHolder(N ^ HBASE);   // return-slot handoff
+        SINK_HOLDER.payload = h;               // far side of the reload: foreign store -> GlobalEscape
+
+        long acc = h.b;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ h.a) + h.b;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + h.a;
+    }
+
+    static long factoryReturnPublishedOracle(int N) {
+        // Same arithmetic as factoryReturnConfinedOracle: the static store is a side effect
+        // that never changes the holder's own fields.
+        int ha = N ^ HBASE;
+        long hb = (N ^ HBASE) + 17L;
+
+        long acc = hb;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += (i ^ ha) + hb;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc + ha;
+    }
+
+    /**
+     * (14) The iterator.next shape.  Unlike factoryReturnConfined's single loop-invariant
+     * holder, a fresh element is allocated and returned from a helper INSIDE the loop -- one
+     * return-slot handoff per iteration, exactly the `Element e = it.next(); e.field` idiom
+     * that dominates real allocation sites.  nextElement is inlined through Path B, so each
+     * iteration's `new` reaches the caller as a store->%return_slot / load pair; the caller
+     * only READS the reloaded element's primitive fields, so every hop stays confined ->
+     * NoEscape, primitive-only, scalar-replaced (", via frame handoff") -- provided the helper
+     * AND its <init> inline, i.e. YuhuMaxInlineLevel is raised so the nested initializer is
+     * flattened rather than left as a residual !yuhu.init_confined call that isSROAPromotable
+     * would veto (which would still make this a correct, just non-scalarized, NoEscape).
+     */
+    static PrimHolder nextElement(int x) {
+        PrimHolder e = new PrimHolder();
+        e.a = x;
+        e.b = x * 3L + 1;
+        return e;
+    }
+
+    static long iteratorNextConfined(int N) {
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            PrimHolder e = nextElement(i);   // fresh element returned via %return_slot each iteration
+            acc += (i ^ e.a) + e.b;          // caller reads only the reloaded element's fields -> confined
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc;
+    }
+
+    static long iteratorNextConfinedOracle(int N) {
+        // e.a == i, e.b == i*3+1, so (i ^ e.a) == 0 and each element contributes 3*i+1.
+        long acc = 0;
+        int n0 = 0, n1 = 1, n2 = 2, n3 = 3;
+        int n4 = 4, n5 = 5, n6 = 6, n7 = 7;
+        for (int i = 0; i < N; i++) {
+            acc += 3L * i + 1;
+
+            if ((n0 & 1)  != 0) n0 += i; else n0 ^= 0x5a;
+            if ((n1 & 2)  == 0) n1 += i; else n1 ^= 0x33;
+            if ((n2 & 4)  != 0) n2 += i; else n2 ^= 0x77;
+            if ((n3 & 1)  == 0) n3 += i; else n3 ^= 0x1f;
+            if ((n4 & 8)  != 0) n4 += i; else n4 ^= 0x2b;
+            if ((n5 & 16) == 0) n5 += i; else n5 ^= 0x4d;
+            if ((n6 & 32) != 0) n6 += i; else n6 ^= 0x6e;
+            if ((n7 & 64) == 0) n7 += i; else n7 ^= 0x9a;
+
+            acc += n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7;
+        }
+        return acc;
+    }
+
     static long check(String tag, long got, long want) {
         if (got != want) {
             System.out.println("FAIL: " + tag + ": got " + got + " want " + want);
@@ -902,6 +1124,12 @@ public class EscRefFieldTest {
                   twoSyncBlocksSameLockeeOracle(warmN));
             check("warm-reentrantAcrossForeign", reentrantAcrossForeignLock(warmN),
                   reentrantAcrossForeignLockOracle(warmN));
+            check("warm-factoryConfined", factoryReturnConfined(warmN),
+                  factoryReturnConfinedOracle(warmN));
+            check("warm-factoryPublished", factoryReturnPublished(warmN),
+                  factoryReturnPublishedOracle(warmN));
+            check("warm-iteratorNext", iteratorNextConfined(warmN),
+                  iteratorNextConfinedOracle(warmN));
         }
 
         final int bigN = 100_000;
@@ -928,6 +1156,12 @@ public class EscRefFieldTest {
                   twoSyncBlocksSameLockeeOracle(bigN));
             check("big-reentrantAcrossForeign", reentrantAcrossForeignLock(bigN),
                   reentrantAcrossForeignLockOracle(bigN));
+            check("big-factoryConfined", factoryReturnConfined(bigN),
+                  factoryReturnConfinedOracle(bigN));
+            check("big-factoryPublished", factoryReturnPublished(bigN),
+                  factoryReturnPublishedOracle(bigN));
+            check("big-iteratorNext", iteratorNextConfined(bigN),
+                  iteratorNextConfinedOracle(bigN));
         }
 
         // The publication fixture must have run through the compiled arm, and
@@ -937,6 +1171,27 @@ public class EscRefFieldTest {
         if (SINK.payload != null) {
             System.out.println("FAIL: refReadPublishedToHeap published a non-null"
                                + " reference read from a never-written field");
+            System.exit(1);
+        }
+
+        // factoryReturnPublished handed a LIVE holder across the return-slot reload into
+        // SINK_HOLDER.payload: it is GlobalEscape, so it is never scalar-replaced and the
+        // stored reference is a real heap oop whose fields survive.  A build that
+        // mis-scalarized the handoff would leave the slot nullified, so read it back through
+        // an instanceof guard first (a null there fails cleanly instead of crashing).
+        Object published = SINK_HOLDER.payload;
+        if (!(published instanceof PrimHolder)) {
+            System.out.println("FAIL: factoryReturnPublished did not publish a live"
+                               + " PrimHolder across the return-slot handoff");
+            System.exit(1);
+        }
+        PrimHolder ph = (PrimHolder) published;
+        long wantPubA = bigN ^ HBASE;
+        long wantPubB = (bigN ^ HBASE) + 17L;
+        if (ph.a != wantPubA || ph.b != wantPubB) {
+            System.out.println("FAIL: factoryReturnPublished payload fields wrong:"
+                               + " a=" + ph.a + " want " + wantPubA
+                               + ", b=" + ph.b + " want " + wantPubB);
             System.exit(1);
         }
 
