@@ -286,24 +286,35 @@ llvm::Expected<llvm::orc::ThreadSafeModule> YuhuIRTransformer::runGCPasses(llvm:
             FPM.addPass(LoopUnrollPass());
         }
 
-        FPM.addPass(InstCombinePass());
-        FPM.addPass(SimplifyCFGPass());
-        // Escape analysis (activity 089, Approach A).  Runs after the loop /
-        // scalar middle-end has stabilized the field-access shapes and strictly
-        // before RS4GC, so non-escaping allocations are still visible as plain
-        // addrspace(1) oops.  M2 is analysis-only (classification + trace);
-        // M3 (YuhuScalarReplacement) additionally rewrites NoEscape primitive-
-        // only allocations into stack allocas, then runs ADCE/SROA/DSE to
-        // scalarize them into SSA registers before RS4GC sees the function.
+        // Escape analysis (activity 089, Approach A).  Runs on builder-fresh IR --
+        // BEFORE InstCombine/SimplifyCFG -- so every `!yuhu.*` instruction tag it depends
+        // on (yuhu.new allocation anchors, yuhu.write_barrier region stamps, the
+        // yuhu.slot.oop / yuhu.return.slot / yuhu.inlinee.arg.slot frame homes, and the
+        // yuhu.alloc_fastpath / yuhu.alloc_slowpath side-effect markers) is still attached
+        // exactly as the barrier / decacher / do_new builders emitted it.  InstCombine
+        // recreates folded instructions (e.g. it merges the exception- and normal-path
+        // return-slot stores into a single store of a freshly built phi) and drops those
+        // tags, which is precisely what an earlier revision of EA worked around with an
+        // "adopt untagged region nodes" fixpoint and what tripped the scalarReplace step-6
+        // unregistered-slot assert.  Feeding EA the unoptimized IR removes the need to
+        // trust builder metadata across the scalar middle-end.  M3 (YuhuScalarReplacement)
+        // rewrites NoEscape allocations into stack allocas and runs ADCE/SROA/DSE to
+        // promote them into SSA registers.
         if (YuhuEscapeAnalysis) {
             FPM.addPass(YuhuEscapeAnalysisPass());
             if (YuhuScalarReplacement) {
                 FPM.addPass(ADCEPass());
                 FPM.addPass(SROAPass(SROAOptions::ModifyCFG));
                 FPM.addPass(DSEPass());
-                FPM.addPass(SimplifyCFGPass());
             }
         }
+        // Canonicalizing scalar middle-end.  This InstCombine + SimplifyCFG pair used to
+        // sit ahead of escape analysis; it is moved here so EA sees the intact builder
+        // tags above, but it still runs strictly before RS4GC, which needs a folded,
+        // simplified CFG.  When escape analysis is off the ordering is unchanged
+        // (loop group -> InstCombine -> SimplifyCFG -> RS4GC).
+        FPM.addPass(InstCombinePass());
+        FPM.addPass(SimplifyCFGPass());
         // PlaceSafepointsPass inserts gc.safepoint_poll for loops,
         // then YuhuRewriteStatepointsForGC converts to gc.statepoint
 //        FPM.addPass(PlaceSafepointsPass());
