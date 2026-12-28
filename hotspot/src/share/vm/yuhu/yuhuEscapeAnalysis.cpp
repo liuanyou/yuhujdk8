@@ -636,7 +636,15 @@ static void analyzeBarrierRegions(const llvm::Function &F, const Value *Anchor,
     ++Plan.Claimed;
 
     llvm::SmallPtrSet<llvm::Instruction *, 32> NodeSet(R.Nodes.begin(), R.Nodes.end());
+
     // 3. split the region into its own blocks and the nodes it grew in program code.
+    //    NB: escape analysis now runs BEFORE InstCombine/SimplifyCFG (see
+    //    YuhuIRTransformer::runGCPasses), so the `yuhu.write_barrier` region stamps are
+    //    still attached exactly as the barrier builder emitted them.  An earlier revision
+    //    of this pass carried an "adopt untagged region nodes" fixpoint here to work around
+    //    InstCombine folding those stamps away when it ran first; that workaround is no
+    //    longer needed and has been removed -- if a region ever shows up untagged again,
+    //    the ordering assumption broke, not the analysis.
     llvm::SmallPtrSet<llvm::BasicBlock *, 8> BlockSet;
     for (llvm::Instruction *I : R.Nodes)
       BlockSet.insert(I->getParent());
@@ -821,6 +829,84 @@ static bool isNonEscapingCallSite(const CallBase *CB) {
   return CST == CallSiteType::leaf_call || CST == CallSiteType::unwind_call;
 }
 
+// Commit-gate backstop.  A scalar-replaced object whose BASE pointer is still a live
+// argument of a call that scalarReplace does NOT erase cannot be promoted by SROA:
+// the addrspace(1) alloca survives into RS4GC, whose findBaseDefiningValue has no
+// AllocaInst case (assert).  classifyAllocation now follows a pure-copy phi/select
+// alias, so such an anchor is normally graded ArgEscape and never reaches the commit
+// gate; this is a fixpoint re-derivation kept as defence in depth -- unlike the
+// classifier's single forward pass it is immune to worklist-order sensitivity to
+// nested phi chains.  It only tracks the object BASE (identity casts, pure-copy
+// phi/select): field addresses, ptr-to-int casts and write-barrier nodes are NOT
+// followed, because SROA promotes an alloca whose individual fields are addressed, and
+// the transform rewrites those field stores and erases the barrier regions, so a call
+// fed by a field address does not keep the base alive.  It also skips the calls the
+// transform removes outright: alloc fast/slow path, a non-escaping leaf/unwind helper,
+// the object's own memset / memcpy / memmove, and the narrowOop-encode / init_confined
+// delegating calls.
+static bool anchorReachesSurvivingCall(const Value *Anchor) {
+  // Phase 1: fixpoint the values that ARE the object base pointer.  A bitcast /
+  // addrspacecast of a base value stays the base; a phi / select does too when every
+  // arm is the base (or null).  Anything else breaks the base-identity chain.
+  DenseSet<const Value *> Obj;
+  Obj.insert(Anchor);
+  SmallVector<const User *, 32> Work;
+  for (const User *U : Anchor->users())
+    Work.push_back(U);
+  while (!Work.empty()) {
+    const User *U = Work.pop_back_val();
+    if (isa<CallBase>(U))
+      continue;  // terminal; graded in phase 2
+    bool Denotes = false;
+    if (isa<BitCastInst>(U) || isa<AddrSpaceCastInst>(U)) {
+      // A pointer-preserving cast reached here is a user of a base value, so its sole
+      // operand is that base -- the result is still the base pointer.
+      Denotes = true;
+    } else if (const auto *PN = dyn_cast<PHINode>(U)) {
+      Denotes = true;
+      for (const Value *In : PN->incoming_values())
+        if (!Obj.count(In) && !isa<ConstantPointerNull>(In)) {
+          Denotes = false;
+          break;
+        }
+    } else if (const auto *SEL = dyn_cast<SelectInst>(U)) {
+      Denotes =
+          (Obj.count(SEL->getTrueValue()) || isa<ConstantPointerNull>(SEL->getTrueValue())) &&
+          (Obj.count(SEL->getFalseValue()) || isa<ConstantPointerNull>(SEL->getFalseValue()));
+    }
+    // GEP field addresses, ptr/int casts, stores, loads and barrier nodes fall through:
+    // they do not denote the object base and are not descended.
+    if (!Denotes)
+      continue;
+    if (Obj.insert(U).second)
+      for (const User *UU : U->users())
+        Work.push_back(UU);  // grew: re-scan this node's consumers
+  }
+  // Phase 2: a surviving call takes an object-denoting value as an argument.
+  for (const Value *V : Obj)
+    for (const User *U : V->users()) {
+      const auto *CB = dyn_cast<CallBase>(U);
+      if (!CB)
+        continue;
+      if (isNonEscapingCallSite(CB))
+        continue;
+      if (CB->getMetadata("yuhu.alloc_fastpath") || CB->getMetadata("yuhu.alloc_slowpath") ||
+          CB->getMetadata("yuhu.narrow_oop_encode"))
+        continue;
+      if (const Function *Callee = CB->getCalledFunction()) {
+        StringRef N = Callee->getName();
+        if (N.starts_with("llvm.memset") || N.starts_with("llvm.memcpy") ||
+            N.starts_with("llvm.memmove"))
+          continue;
+      }
+      if (CB->getMetadata("yuhu.init_confined") && CB->arg_size() > 1 &&
+          CB->getArgOperand(1) == V)
+        continue;  // receiver of a trivially-delegating initializer, not a leak
+      return true;
+    }
+  return false;
+}
+
 // Reloads the walk joined are handed to the transform in SlotHandoff, whichever
 // channel wrote the slot: a deopt/GC home (`yuhu.slot.oop`, stamped by
 // YuhuDecacher::process_stack_slot / process_local_slot and read back by
@@ -898,9 +984,53 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
     // not escaped yet, but we must keep following where the derived value goes.
     // A write barrier's card/region arithmetic is transparent for the same reason
     // (isBarrierInst); its own stores, loads and calls are still graded below.
-    if (isa<PHINode>(U) || isa<SelectInst>(U) || isa<BitCastInst>(U) ||
-        isa<AddrSpaceCastInst>(U) || isa<GetElementPtrInst>(U) ||
-        isa<PtrToIntInst>(U) || isa<IntToPtrInst>(U) || isa<TruncInst>(U) || isBarrierInst(U)) {
+    //
+    // A phi / select is special among the containers: it can be a second NAME for
+    // the object that a downstream consumer reaches instead of the anchor.  When
+    // every incoming (select) arm is the object -- the anchor, an already-registered
+    // alias, a value derivesFrom sees through, or null -- the merged pointer always
+    // denotes our object, so register the container in Aliases.  Without that, the
+    // call/store/return branches below never recognise the object flowing through the
+    // container (an interpreter-stack slot phi that re-exports %object to a runtime
+    // call, say) and the anchor is misgraded NoEscape; the resulting headerless stack
+    // alloca is then still a live call argument, SROA cannot fold it away, and it
+    // reaches RS4GC, whose findBaseDefiningValue has no AllocaInst case (assert).
+    // A merge that also carries a foreign value does NOT necessarily denote our
+    // object, so it stays an opaque transparent container exactly as before: we only
+    // add escape coverage for pure-copy merges, never remove it.
+    if (const auto *PN = dyn_cast<PHINode>(U)) {
+      bool PureCopy = true;
+      for (const Value *In : PN->incoming_values())
+        if (In != Anchor && !Aliases.count(In) &&
+            !derivesFrom(Anchor, In, &Aliases) &&
+            !isa<ConstantPointerNull>(In)) {
+          PureCopy = false;
+          break;
+        }
+      if (PureCopy)
+        Aliases.insert(PN);
+      for (const User *UU : PN->users())
+        Work.push_back(UU);
+      continue;
+    }
+    if (const auto *SEL = dyn_cast<SelectInst>(U)) {
+      bool PureCopy = true;
+      for (const Value *Arm : {SEL->getTrueValue(), SEL->getFalseValue()})
+        if (Arm != Anchor && !Aliases.count(Arm) &&
+            !derivesFrom(Anchor, Arm, &Aliases) &&
+            !isa<ConstantPointerNull>(Arm)) {
+          PureCopy = false;
+          break;
+        }
+      if (PureCopy)
+        Aliases.insert(SEL);
+      for (const User *UU : SEL->users())
+        Work.push_back(UU);
+      continue;
+    }
+    if (isa<BitCastInst>(U) || isa<AddrSpaceCastInst>(U) ||
+        isa<GetElementPtrInst>(U) || isa<PtrToIntInst>(U) ||
+        isa<IntToPtrInst>(U) || isa<TruncInst>(U) || isBarrierInst(U)) {
       for (const User *UU : U->users())
         Work.push_back(UU);
       continue;
@@ -2967,13 +3097,29 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
 
   // Only run the transform when at least one candidate will actually be scalar-replaced
   // (not refused for slot sharing, not refused for a shared barrier region, not still
-  // deferred to an elision that did not confirm), or when some lock was elided above.
+  // deferred to an elision that did not confirm, and not refused by the commit-gate
+  // backstop below), or when some lock was elided above.  Compute WillCommit for every
+  // candidate in this single pass so the decision here and the transform loop agree.
   bool AnyScalarWillRun = false;
-  for (const Candidate &C : ScalarCandidates)
-    if (!C.OopSlotHasDifferentAllocas && !C.SharedBarrierRegion && !C.DeferToElision) {
-      AnyScalarWillRun = true;
-      break;
+  SmallVector<bool, 4> WillCommit(ScalarCandidates.size(), false);
+  for (unsigned Idx = 0; Idx < ScalarCandidates.size(); ++Idx) {
+    const Candidate &C = ScalarCandidates[Idx];
+    if (C.OopSlotHasDifferentAllocas || C.SharedBarrierRegion || C.DeferToElision)
+      continue;
+    // Backstop: an object still passed to a call the transform cannot erase would
+    // leave its headerless stack alloca live into RS4GC (no AllocaInst case in
+    // findBaseDefiningValue).  classifyAllocation normally already grades this
+    // ArgEscape; this catches any residual path (e.g. a nested phi chain the
+    // single forward pass reached out of order).
+    if (anchorReachesSurvivingCall(C.Anchor)) {
+      if (YuhuTraceEscapeAnalysis)
+        errs() << "Yuhu EA: scalar replacement refused for " << F.getName()
+               << " -- object still live at a surviving call (alias re-scan)\n";
+      continue;
     }
+    WillCommit[Idx] = true;
+    AnyScalarWillRun = true;
+  }
   if (!AnyScalarWillRun && !LockElided)
     return PreservedAnalyses::all();
 
@@ -2983,9 +3129,7 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
   // Idx keeps per-candidate IR dumps distinct when a method has several
   // scalarizable allocations (otherwise every dump overwrites the last).
   for (unsigned Idx = 0; Idx < ScalarCandidates.size(); ++Idx)
-      if (!ScalarCandidates[Idx].OopSlotHasDifferentAllocas &&
-          !ScalarCandidates[Idx].SharedBarrierRegion &&
-          !ScalarCandidates[Idx].DeferToElision)
+      if (WillCommit[Idx])
           scalarReplace(ScalarCandidates[Idx].Anchor, ScalarCandidates[Idx].Size, F, Idx,
                         ScalarCandidates[Idx].Handoff, ScalarCandidates[Idx].Plan);
 
