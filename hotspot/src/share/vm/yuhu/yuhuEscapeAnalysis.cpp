@@ -384,6 +384,16 @@ struct SlotHandoff {
   // the callee's oop-typed argument becomes a GC-visible pointer to a stack slot --
   // the same reason isSROAPromotable rejects an anchor used by a call directly.
   bool ReloadCallArg = false;
+  // An SSA phi / select merges this object (anchor / a derivation / a joined alias)
+  // with a FOREIGN value -- not through a reload hop, but directly in the dataflow
+  // (e.g. an interpreter local that holds the object on one edge and some other oop
+  // on another).  The merged value may be this object on the object edge, so anything
+  // downstream of the phi (a call argument, a foreign store, a return) can observe the
+  // object: it must not be scalarized.  It also cannot be forwarded (step 1b would
+  // replace the foreign edge's value with the stack object), so -- like ReloadMerge --
+  // the candidate is refused.  Distinct from the pure-copy phi/select that the walk
+  // joins into `Aliases` (every arm denotes the object), which is safe to forward.
+  bool PhiForeignMerge = false;
   // Informational: at least one reload was followed (used by the trace output).
   bool FollowedReload = false;
   // Lock elision Phase A: the object's only demotion is a confined monitor --
@@ -996,34 +1006,38 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
     // alloca is then still a live call argument, SROA cannot fold it away, and it
     // reaches RS4GC, whose findBaseDefiningValue has no AllocaInst case (assert).
     // A merge that also carries a foreign value does NOT necessarily denote our
-    // object, so it stays an opaque transparent container exactly as before: we only
-    // add escape coverage for pure-copy merges, never remove it.
+    // object, so it cannot be joined into Aliases (forwarding would replace the foreign
+    // edge with the stack object).  But on the object edge the phi *can* be our object,
+    // so everything downstream may observe it -- this is a may-escape, and the candidate
+    // is refused via Handoff.PhiForeignMerge rather than aliased.
     if (const auto *PN = dyn_cast<PHINode>(U)) {
-      bool PureCopy = true;
-      for (const Value *In : PN->incoming_values())
-        if (In != Anchor && !Aliases.count(In) &&
-            !derivesFrom(Anchor, In, &Aliases) &&
-            !isa<ConstantPointerNull>(In)) {
-          PureCopy = false;
-          break;
-        }
-      if (PureCopy)
-        Aliases.insert(PN);
+      bool HasObject = false, HasForeign = false;
+      for (const Value *In : PN->incoming_values()) {
+        if (In == Anchor || Aliases.count(In) || derivesFrom(Anchor, In, &Aliases))
+          HasObject = true;
+        else if (!isa<ConstantPointerNull>(In))
+          HasForeign = true;
+      }
+      if (HasObject && !HasForeign)
+        Aliases.insert(PN);  // pure-copy merge: a second name for the object, safe to forward
+      else if (HasObject && HasForeign)
+        Out_Handoff.PhiForeignMerge = true;  // object may flow on past a foreign merge
       for (const User *UU : PN->users())
         Work.push_back(UU);
       continue;
     }
     if (const auto *SEL = dyn_cast<SelectInst>(U)) {
-      bool PureCopy = true;
-      for (const Value *Arm : {SEL->getTrueValue(), SEL->getFalseValue()})
-        if (Arm != Anchor && !Aliases.count(Arm) &&
-            !derivesFrom(Anchor, Arm, &Aliases) &&
-            !isa<ConstantPointerNull>(Arm)) {
-          PureCopy = false;
-          break;
-        }
-      if (PureCopy)
-        Aliases.insert(SEL);
+      bool HasObject = false, HasForeign = false;
+      for (const Value *Arm : {SEL->getTrueValue(), SEL->getFalseValue()}) {
+        if (Arm == Anchor || Aliases.count(Arm) || derivesFrom(Anchor, Arm, &Aliases))
+          HasObject = true;
+        else if (!isa<ConstantPointerNull>(Arm))
+          HasForeign = true;
+      }
+      if (HasObject && !HasForeign)
+        Aliases.insert(SEL);  // pure-copy select: still the object on both arms
+      else if (HasObject && HasForeign)
+        Out_Handoff.PhiForeignMerge = true;  // object may flow on past a foreign merge
       for (const User *UU : SEL->users())
         Work.push_back(UU);
       continue;
@@ -2768,14 +2782,17 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     // receives the pointer.  A reload that is exclusive to this object is fine --
     // step 1b forwards it -- whether or not the slot is also a registered home.
     if (St != YuhuEscapeState::GlobalEscape &&
-        (Handoff.ForeignIncomer || Handoff.ReloadMerge || Handoff.ReloadCallArg)) {
+        (Handoff.ForeignIncomer || Handoff.ReloadMerge || Handoff.ReloadCallArg ||
+         Handoff.PhiForeignMerge)) {
       St = YuhuEscapeState::GlobalEscape;
       if (Handoff.ForeignIncomer)
         Reason = "frame handoff slot also holds a foreign value";
       else if (Handoff.ReloadMerge)
         Reason = "frame handoff reload merged with a foreign value";
-      else
+      else if (Handoff.ReloadCallArg)
         Reason = "frame handoff reload passed to a call";
+      else
+        Reason = "object merged with a foreign value in a control-flow node";
     }
     switch (St) {
       case YuhuEscapeState::NoEscape:   ++NoEsc; break;
