@@ -59,17 +59,17 @@
 # refReadPublishedToHeap now scalarize); scenario 4 keeps the refusal wording only because
 # +YuhuScalarReplacement is off, so nothing mutates and the read would still be undef.
 #
-# Representation-dependent detection of a bare null test: under UseCompressedOops
-# InstCombine folds `icmp eq (inttoptr %decoded), null` into `icmp eq i64 %decoded, 0`,
-# erasing the inttoptr that collectReferenceLoads peels back from, so a field whose only
-# use is a bare null test is not DETECTED as a reference read in the compressed arms
-# (scenarios 4/5/6) but IS in the uncompressed arm (scenario 7).  With the never-written
-# read now default-initialised rather than refused, BOTH arms scalarize refNullTestOnly --
-# the compressed arm grades it primitive-only (the read folded away, "primitive-only,
-# scalar-replaced"), the uncompressed arm grades it a reference field ("reference fields
-# mirrored, scalar replacement applied") -- so it is no longer refused anywhere.  Both are
-# sound: the field is never written, so it holds the fresh-allocation null and the `!= null`
-# test resolves to false either way.
+# Representation-independent detection of a bare null test: since 7ad8891086 moved
+# InstCombine / SimplifyCFG AFTER YuhuEscapeAnalysis, EA classifies from the raw
+# getfield -> inttoptr(decode) -> icmp chain in BOTH compressed and uncompressed
+# arms, so a field whose only use is a bare `!= null` test IS detected as a
+# reference read in every scenario.  With the never-written reference read now
+# default-initialised (step 6b) and widened to a mirrored `ptr addrspace(1)`
+# (step 6a) rather than refused, both arms scalarize refNullTestOnly with the
+# "reference fields mirrored, scalar replacement applied" wording -- same as
+# readOnlyRefField.  There is no longer a compressed primitive-only fold to
+# assert on; refNullTestOnly lives in CO_READ_METHODS / REF_READONLY_ACCEPTED
+# alongside the other read-only reference-field shapes.
 #
 # Scenarios
 #   1. Baseline: stock JVM, fixture self-consistent.
@@ -85,9 +85,12 @@
 #        primitiveOnlyControl    -> NoEscape, no reference-field wording at all
 #        readOnlyRefField        -> NoEscape + "(has reference field, not
 #                                   scalarized, read as an object)"  <-- the rule
-#        refNullTestOnly         -> compressed: NoEscape with NO reference-field wording (the
-#                                   bare `!= null` decode folds away, undetected); uncompressed
-#                                   (scenario 7): refused "read as an object"
+#        refNullTestOnly         -> same as readOnlyRefField: EA now sees the raw
+#                                   inttoptr decode (IC/SC runs after EA), so the
+#                                   bare null test is graded as a reference-field
+#                                   read ("has reference field, not scalarized,
+#                                   read as an object") in both compressed and
+#                                   uncompressed arms
 #        refReadPublishedToHeap  -> same; the foreign store of a READ value is not
 #                                   an escape, so this verdict comes only from the
 #                                   read rule
@@ -236,11 +239,12 @@ READ_METHODS="readOnlyRefField refNullTestOnly refReadPublishedToHeap"
 # Methods with a reference-typed field (read-only, read+written or self-referential).  Used
 # for IR collection; which of them the transform accepts is decided by the gate in scenario 5.
 REF_METHODS="$READ_METHODS refStoredThenReadBack selfRefFieldStore"
-# Compressed-oop arms (scenarios 4/5/6): the read rule fires on these two.  The bare null test
-# (refNullTestOnly) is folded away under compressed oops and graded primitive-only here, detected
-# only in scenario 7 -- an accepted, gated outcome (see the top note).
-CO_READ_METHODS="readOnlyRefField refReadPublishedToHeap"
-CO_FOLD_PRIMITIVE="refNullTestOnly"
+# Compressed-oop arms (scenarios 4/5/6): the read rule fires on these three.
+# After 7ad8891086 (IC/SC moved AFTER EA) there is no compressed-only primitive
+# fold any more -- the null-test read is detected as a reference-field read in
+# every arm, so refNullTestOnly joins CO_READ_METHODS / REF_READONLY_ACCEPTED
+# instead of being asserted separately.
+CO_READ_METHODS="readOnlyRefField refNullTestOnly refReadPublishedToHeap"
 # Compressed-oop arms, split by what the reference-field gate ends up doing (WITH
 # +YuhuScalarReplacement -- in the analysis-only scenario 4 everything is "not scalarized"):
 #   REF_REFUSED_CO      -- the self-referential store (SelfRefStore) stops the transform, so
@@ -252,7 +256,7 @@ CO_FOLD_PRIMITIVE="refNullTestOnly"
 #   REF_MIRRORED_CO     -- a reference field written before it is read, barrier region
 #                          erasable; scalarized and its barriers go ("[1-9] of [1-9] erased").
 REF_REFUSED_CO="selfRefFieldStore"
-REF_READONLY_ACCEPTED="readOnlyRefField refReadPublishedToHeap"
+REF_READONLY_ACCEPTED="readOnlyRefField refNullTestOnly refReadPublishedToHeap"
 REF_MIRRORED_CO="refStoredThenReadBack"
 # Method refused by the volatile READ grading instead.
 VOL_METHOD=volatilePrimFieldRead
@@ -554,18 +558,10 @@ for m in $CO_READ_METHODS; do
         overall_rc=1
     fi
 done
-# The compressed fold (asserted, not held): refNullTestOnly's only reference read is a bare
-# `!= null` test whose decode InstCombine reduces to an integer compare, erasing the inttoptr
-# collectReferenceLoads anchors on -- so this arm grades the field with no reference-field
-# wording.  Scenario 7 (uncompressed) detects and refuses the same field instead.
-if grep -E "EscRefFieldTest::${CO_FOLD_PRIMITIVE}[^ ]* +alloc size=" "$LOG4" |
-       grep -qE "has reference field|read as an object"; then
-    echo "FAIL: ${CO_FOLD_PRIMITIVE}() reported as a reference field under compressed oops (fold not applied?)"
-    show_verdicts "$CO_FOLD_PRIMITIVE" "$LOG4"
-    overall_rc=1
-else
-    echo "PASS: ${CO_FOLD_PRIMITIVE}() null test folded -- compressed arm grades it primitive (no reference field)"
-fi
+# (Scenario 4 previously asserted a compressed-only primitive fold for
+# refNullTestOnly; that arm is retired because IC/SC now runs AFTER EA, so the
+# inttoptr decode chain survives to classifyAllocation and refNullTestOnly is
+# graded as a reference-field read like the other two in CO_READ_METHODS.)
 
 # Store-side grading, now reachable: the object's own write barrier must not read as
 # a leak (the `yuhu.write_barrier` stamp), so the walk gets to the store and grades
@@ -689,11 +685,13 @@ echo ""
 # ===========================================================================
 # Scenario 5: SCALAR-REPLACEMENT TEST (+YuhuScalarReplacement).  This is the arm where the
 # reference-field gate decides: the never-written reference READS are now default-initialised
-# and scalarized (readOnlyRefField / refReadPublishedToHeap, mirrored as null), the
+# and scalarized (readOnlyRefField / refNullTestOnly / refReadPublishedToHeap, mirrored as null
+# via step 6a wide ptr addrspace(1)), the
 # self-referential store is refused by a fact and keeps its heap object, refStoredThenReadBack
-# is accepted and loses its write barriers, and refNullTestOnly is classified primitive-only
-# (InstCombine folds its `!= null` decode) and so is scalar-replaced -- an accepted, asserted
-# outcome.
+# is accepted and loses its write barriers.  refNullTestOnly is no longer a compressed-only
+# primitive-fold case (7ad8891086 moved IC/SC AFTER EA, so the decode chain survives to
+# classifyAllocation) -- it scalarizes via the same mirrored-reference-field path as the
+# other two read-only shapes.
 # ===========================================================================
 LOG5="$TMP_DIR/scenario5.log"
 IR5_DIR="$TMP_DIR/ir_scalar_on"
@@ -927,18 +925,12 @@ for m in $REF_MIRRORED_CO; do
     fi
 done
 
-# The folded null test (accepted, asserted not held): under compressed oops refNullTestOnly's
-# only reference read is a bare `!= null` test whose decode InstCombine erases, so the field is
-# graded primitive-only and the transform scalarizes it.  The field is never written and its read
-# never reaches an observable use, so this verdict is sound.
-if grep -E "EscRefFieldTest::${CO_FOLD_PRIMITIVE}[^ ]* +alloc size=.*-> NoEscape" "$LOG5" |
-       grep -q "primitive-only, scalar-replaced"; then
-    echo "PASS: ${CO_FOLD_PRIMITIVE}() folded to primitive-only and scalar-replaced"
-else
-    echo "FAIL: ${CO_FOLD_PRIMITIVE}() not graded primitive-only, scalar-replaced as expected:"
-    show_verdicts "$CO_FOLD_PRIMITIVE" "$LOG5"
-    overall_rc=1
-fi
+# (Scenario 5 previously asserted a compressed-only primitive-only scalar
+# replacement for refNullTestOnly.  Retired: with IC/SC running AFTER EA, the
+# null-test read is graded as a reference-field read, so refNullTestOnly now
+# scalarizes via the REF_READONLY_ACCEPTED loop above -- the same
+# "reference fields mirrored, scalar replacement applied" wording as
+# readOnlyRefField and refReadPublishedToHeap.)
 
 # Return-slot / frame-handoff pair (asserts the crossing scalarReplace step 1b forwards).
 # confined -> accepted: "scalar-replaced, via frame handoff" (FollowedReload true, reload
@@ -1011,14 +1003,10 @@ for m in $REF_READONLY_ACCEPTED; do
         overall_rc=1
     fi
 done
-if grep -E "EscRefFieldTest::${CO_FOLD_PRIMITIVE}[^ ]* +alloc size=.*-> NoEscape" "$LOG6" |
-       grep -q "primitive-only, scalar-replaced"; then
-    echo "PASS: ${CO_FOLD_PRIMITIVE}() still folded to primitive-only, scalar-replaced under DeoptimizeALot"
-else
-    echo "FAIL: ${CO_FOLD_PRIMITIVE}() verdict changed under DeoptimizeALot:"
-    show_verdicts "$CO_FOLD_PRIMITIVE" "$LOG6"
-    overall_rc=1
-fi
+# refNullTestOnly's scenario-6 "primitive-only under DeoptimizeALot" block was
+# retired alongside the scenario-4/5 fold assertions: after 7ad8891086 it
+# scalarizes via the REF_READONLY_ACCEPTED arm above, and the DeoptimizeALot
+# churn must not change that verdict either.
 
 # A barrier verdict must not depend on the deopt churn either: spilling and slot
 # reloads add users of the field address, and the stamped barrier region has to stay
