@@ -917,6 +917,64 @@ static bool anchorReachesSurvivingCall(const Value *Anchor) {
   return false;
 }
 
+// Does V definitely denote the anchor object?  Covers the plain cases (V is the
+// anchor, an alias already registered in Aliases, or a value derivesFrom reaches
+// through bitcast / GEP / inttoptr / narrow_oop_encode), and additionally walks
+// NESTED phi / select chains that the single-pass escape walk cannot yet have in
+// Aliases when an outer phi is visited.  Interpreter locals merge every bci and
+// exception-handler join, so the outer phi of a nested-sync region can be reached
+// before its inner loop-carried pure-copy chain has been entered into Aliases;
+// without this on-demand resolver the classifier's `Aliases.count(In) ||
+// derivesFrom(...)` test flags the inner phi as foreign and misgrades the
+// candidate as GlobalEscape.  ConstantPointerNull is NOT a denotation here --
+// null arms stay neutral so the caller still distinguishes them from foreign
+// arms, matching the pre-existing rule.  Back-edge visits return true (greatest
+// fixed point): a loop carrying only anchor / pure-copy aliases resolves as
+// alias, while a loop whose other arm is a genuinely foreign oop still fails
+// the forward walk because that arm is not an anchor denotation.  Denoting
+// memoises resolved positives; InProgress guards cycles.
+bool isAnchorDenotation(const Value *Anchor,
+                        const DenseSet<const Value *> &Aliases,
+                        DenseSet<const Value *> &Denoting,
+                        DenseSet<const Value *> &InProgress,
+                        const Value *V) {
+  if (V == Anchor || Aliases.count(V) || derivesFrom(Anchor, V, &Aliases))
+    return true;
+  if (Denoting.count(V))
+    return true;
+  if (InProgress.count(V))
+    return true; // back edge: optimistic; a foreign arm elsewhere fails the caller
+  if (const auto *PN = dyn_cast<PHINode>(V)) {
+    InProgress.insert(V);
+    bool All = true;
+    for (const Value *In : PN->incoming_values())
+      if (!isAnchorDenotation(Anchor, Aliases, Denoting, InProgress, In)) {
+        All = false;
+        break;
+      }
+    InProgress.erase(V);
+    if (All) {
+      Denoting.insert(V);
+      return true;
+    }
+    return false;
+  }
+  if (const auto *SEL = dyn_cast<SelectInst>(V)) {
+    InProgress.insert(V);
+    bool All = isAnchorDenotation(Anchor, Aliases, Denoting, InProgress,
+                                  SEL->getTrueValue()) &&
+               isAnchorDenotation(Anchor, Aliases, Denoting, InProgress,
+                                  SEL->getFalseValue());
+    InProgress.erase(V);
+    if (All) {
+      Denoting.insert(V);
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
 // Reloads the walk joined are handed to the transform in SlotHandoff, whichever
 // channel wrote the slot: a deopt/GC home (`yuhu.slot.oop`, stamped by
 // YuhuDecacher::process_stack_slot / process_local_slot and read back by
@@ -978,6 +1036,13 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
   // object at the next store; scalarReplace forwards exactly this set.
   DenseSet<const Value *> Aliases;
   Aliases.insert(Anchor);
+  // Per-candidate state for isAnchorDenotation.  Denoting memoises phi/select
+  // values proven to be pure-copy chains of the anchor so the resolver never
+  // re-walks the same subgraph; InProgress guards cycles on loop-carried phis
+  // (a back edge returns true; a truly foreign arm still fails the forward
+  // walk).  Both live for the whole classifyAllocation call.
+  DenseSet<const Value *> Denoting;
+  DenseSet<const Value *> InProgress;
   bool SawCallArg = false;
 
   while (!Work.empty()) {
@@ -1013,7 +1078,10 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
     if (const auto *PN = dyn_cast<PHINode>(U)) {
       bool HasObject = false, HasForeign = false;
       for (const Value *In : PN->incoming_values()) {
-        if (In == Anchor || Aliases.count(In) || derivesFrom(Anchor, In, &Aliases))
+        // Recursive: a phi whose incoming chain is only more pure-copy phis
+        // still denotes the object even when the walk has not yet registered
+        // those inner phis in Aliases.  See isAnchorDenotation.
+        if (isAnchorDenotation(Anchor, Aliases, Denoting, InProgress, In))
           HasObject = true;
         else if (!isa<ConstantPointerNull>(In))
           HasForeign = true;
@@ -1029,7 +1097,7 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
     if (const auto *SEL = dyn_cast<SelectInst>(U)) {
       bool HasObject = false, HasForeign = false;
       for (const Value *Arm : {SEL->getTrueValue(), SEL->getFalseValue()}) {
-        if (Arm == Anchor || Aliases.count(Arm) || derivesFrom(Anchor, Arm, &Aliases))
+        if (isAnchorDenotation(Anchor, Aliases, Denoting, InProgress, Arm))
           HasObject = true;
         else if (!isa<ConstantPointerNull>(Arm))
           HasForeign = true;
