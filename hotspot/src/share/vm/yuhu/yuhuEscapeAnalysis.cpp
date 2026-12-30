@@ -982,7 +982,7 @@ bool isAnchorDenotation(const Value *Anchor,
 // an interpreter local (every arm denotes the object, null arms included, see the phi branch
 // below) and the reload of a followed frame-slot hop.
 //
-// Three downstream sites re-derived the fact from SSA IDENTITY alone and so saw a strictly
+// Four downstream sites re-derived the fact from SSA IDENTITY alone and so saw a strictly
 // smaller set than the classifier acted on:
 //   * eraseMonitorSlotStores (lock elision Phase C): `synchronized (localVar)` stores the
 //     local's phi into the BasicObjectLock slot, so the erase matched nothing, the elision
@@ -992,6 +992,11 @@ bool isAnchorDenotation(const Value *Anchor,
 //   * scalarReplace step 1's home-registration scan: such a home never reached
 //     attach_scalar_object, so its statepoint's DeoptBundle described a slot step 6 nullifies
 //     without a scalar object to rebuild it from;
+//   * scalarReplace step 1.5's leaf-call erasure: a +VerifyOops verify_oop_wrapper call passes
+//     the local's phi (and, at a decode site, a ptrtoint of it as the holder), so the call
+//     survived, was renamed onto the alloca by step 5, and that surviving call user is what
+//     isAllocaPromotable refuses -- SROA left the object in memory and RS4GC's
+//     findBaseDefiningValue, which has no AllocaInst case, asserted;
 //   * the driver's lockeeRegisteredAt: the Phase C.2/C.3b gate could not see those homes, so
 //     the same shape silently fell back to the B.2 heap path.
 // Keeping one predicate makes attribution and rewrite agree by construction.  A frame-slot
@@ -1616,8 +1621,11 @@ static bool isSROAPromotable(const llvm::Value *Anchor) {
     // A Yuhu leaf_call / unwind_call helper (verify_oop_wrapper, Math / klass
     // subtype check, card-mark barrier, frame teardown) receives the anchor as
     // an argument but does not publish it -- see isNonEscapingCallSite.  It must
-    // not veto promotion here: scalarReplace step 1.5 erases these calls before
-    // the step-2 RAUW, so their anchor operand is gone by rewrite time.  This is
+    // not veto promotion here: scalarReplace erases these calls (step 1.5, re-run after
+    // step 5's phi RAUW) on the whole alias class, so no operand of theirs survives to
+    // RS4GC.  Note this scan only sees DIRECT users: a helper reached through an
+    // interpreter-local phi is judged by the PHI branch above, so the erasure -- not this
+    // gate -- is what keeps such a call from pinning the alloca against SROA.  This is
     // the SAME gate as the escape classifier's; init_confined calls are NOT
     // leaf_call, so they still fall through to the conservative rejection below.
     if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(U))
@@ -2036,16 +2044,34 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
   //     verify_oop_wrapper abort on a stack address.  These sites carry no deopt
   //     bundle (the recorder skips add_safepoint for leaf/unwind), so removing
   //     them is safe.  Runs before step 2 so the RAUW never sees them.
-  {
+  //
+  //     "Carries this candidate" is the shared denotation test, not SSA identity -- the
+  //     fourth site of that bug (see valueDenotesObject).  A +VerifyOops build stamps a
+  //     verify_oop_wrapper(target, msg, holder, field_off, site) call at every decode,
+  //     decache and putfield site, and what those pass is the INTERPRETER LOCAL, i.e. a
+  //     pure-copy phi of the anchor (`%local_1_`, `%local_2_118`), for the holder operand
+  //     a ptrtoint of that same phi.  derivesFrom stops at a phi, so an identity scan
+  //     erased only the calls that read the anchor directly, step 5 renamed the rest onto
+  //     the alloca, and a call user is exactly what isAllocaPromotable refuses: SROA left
+  //     the stack object alive, and RS4GC's findBaseDefiningValue has no AllocaInst case
+  //     ("missing instruction case in findBaseDefiningValue").  Without +VerifyOops no
+  //     such call exists, which is why the assert was flag-dependent.
+  //
+  //     The lambda is also re-run after step 5 (see below), where identity is exact again.
+  auto eraseAnchorLeafCalls = [&](const char *Stage) {
     llvm::SmallVector<llvm::CallBase *, 4> LeafCalls;
     for (llvm::BasicBlock &BB : F)
       for (llvm::Instruction &I : BB) {
         auto *CB = llvm::dyn_cast<llvm::CallBase>(&I);
         if (CB == nullptr || !isNonEscapingCallSite(CB))
           continue;
+        // Every candidate-touching helper returns void; deleting one whose result is
+        // still live would dangle its users, so leave it to the classifier's refusal.
+        if (!CB->use_empty())
+          continue;
         bool touchesAnchor = false;
         for (const llvm::Value *A : CB->args())
-          if (A == static_cast<const llvm::Value *>(Alloca) || derivesFrom(Alloca, A)) {
+          if (valueDenotesObject(A, Alloca, Handoff.Denotations)) {
             touchesAnchor = true;
             break;
           }
@@ -2056,7 +2082,11 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
       CB->dropAllReferences();
       CB->eraseFromParent();
     }
-  }
+    if (YuhuTraceScalarReplacement && !LeafCalls.empty())
+      errs() << "YuhuScalar: erased " << LeafCalls.size()
+             << " leaf_call site(s) carrying the candidate at " << Stage << "\n";
+  };
+  eraseAnchorLeafCalls("step 1.5");
   dump_stage("post_step1_5");
 
   // 2. Replace all uses of the fast-path allocation value.  In the
@@ -2207,6 +2237,17 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
     }
   }
   dump_stage("post_step5");
+
+  // 5b. Backstop for the helper-call erasure of step 1.5.  Step 5 just renamed every
+  //     phi it could reach onto the alloca, so an operand that step 1.5 could not resolve
+  //     -- one the classifier never joined into the alias class, e.g. a merge it did not
+  //     visit at all -- now matches by identity.  Runs on an already-rewritten value graph,
+  //     hence no dependence on the classifier being complete, and for the shapes on record
+  //     (decode / decache verify sites over interpreter locals) it erases nothing, because
+  //     step 1.5 already resolved them through Handoff.Denotations.  What it protects is the
+  //     invariant RS4GC cannot enforce itself: a scalar alloca must reach it with no
+  //     surviving call user, or the promotion is lost and findBaseDefiningValue asserts.
+  eraseAnchorLeafCalls("step 5b");
 
   // 6. Nullify spill stores and fold ICmp null-checks where Alloca is the
   //    non-address operand.  Spill stores write the oop pointer into frame
@@ -3225,8 +3266,8 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
     // lock-stub call takes monitor_addr, not the anchor, so isSROAPromotable never sees a
     // lock-stub CallBase user; the !yuhu.monitor.slot store is a StoreInst user it already
     // accepts.  A +VerifyOops build DOES add a verify_oop_wrapper(anchor) CallBase user --
-    // isSROAPromotable lets it through via isNonEscapingCallSite and scalarReplace step 1.5
-    // erases it.)
+    // isSROAPromotable lets it through via isNonEscapingCallSite and scalarReplace erases it
+    // on the candidate's alias class, at step 1.5 and again after step 5.)
     const bool ScalarBase = YuhuScalarReplacement && St == YuhuEscapeState::NoEscape &&
                             (primitiveOnly || refFieldsOk) && !HasVolatileField &&
                             isSROAPromotable(&I);
