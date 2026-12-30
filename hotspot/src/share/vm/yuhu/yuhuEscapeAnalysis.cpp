@@ -975,6 +975,34 @@ bool isAnchorDenotation(const Value *Anchor,
   return false;
 }
 
+// "This SSA value denotes the candidate object" -- ONE definition, shared by every site that
+// has to agree with what classifyAllocation attributed to the anchor.  It is the classifier's
+// own test: the anchor, anything derivesFrom sees through (address arithmetic, the narrowOop
+// encode chain), or anything the walk joined into the alias set -- a pure-copy phi/select over
+// an interpreter local (every arm denotes the object, null arms included, see the phi branch
+// below) and the reload of a followed frame-slot hop.
+//
+// Three downstream sites re-derived the fact from SSA IDENTITY alone and so saw a strictly
+// smaller set than the classifier acted on:
+//   * eraseMonitorSlotStores (lock elision Phase C): `synchronized (localVar)` stores the
+//     local's phi into the BasicObjectLock slot, so the erase matched nothing, the elision
+//     still erased the stub calls and un-deferred the candidate, step 5 renamed the phi to the
+//     alloca, and step 6 asserted on the leftover store ("scalar-replaced object spilled to an
+//     unregistered frame slot");
+//   * scalarReplace step 1's home-registration scan: such a home never reached
+//     attach_scalar_object, so its statepoint's DeoptBundle described a slot step 6 nullifies
+//     without a scalar object to rebuild it from;
+//   * the driver's lockeeRegisteredAt: the Phase C.2/C.3b gate could not see those homes, so
+//     the same shape silently fell back to the B.2 heap path.
+// Keeping one predicate makes attribution and rewrite agree by construction.  A frame-slot
+// store with NO channel tag is still refused (step 6's assert), and a merge with a genuinely
+// foreign value is still GlobalEscape (PhiForeignMerge), so nothing is gained here that the
+// classifier did not already claim.
+bool valueDenotesObject(const Value *V, const Value *Anchor,
+                        const DenseSet<const Value *> &Aliases) {
+  return V == Anchor || derivesFrom(Anchor, V, &Aliases) || Aliases.count(V);
+}
+
 // Reloads the walk joined are handed to the transform in SlotHandoff, whichever
 // channel wrote the slot: a deopt/GC home (`yuhu.slot.oop`, stamped by
 // YuhuDecacher::process_stack_slot / process_local_slot and read back by
@@ -1179,8 +1207,7 @@ YuhuEscapeState classifyAllocation(const Value *Anchor, const llvm::DataLayout &
       const Value *Addr = SI->getPointerOperand();
       const Value *Val = SI->getValueOperand();
       bool IntoObject = derivesFrom(Anchor, Addr, &Aliases);
-      bool ValIsObject = (Val == Anchor) || derivesFrom(Anchor, Val, &Aliases) ||
-                         Aliases.count(Val);
+      bool ValIsObject = valueDenotesObject(Val, Anchor, Aliases);
       if (ValIsObject && !IntoObject) {
         const Value *SlotBase;
         int64_t SlotOff;
@@ -1951,7 +1978,15 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
       RL->replaceAllUsesWith(Alloca);
   dump_stage("post_step1b");
 
-    // collect metadata values of yuhu.local.oop and yuhu.stack.oop tags
+    // Register EVERY frame-slot home of this candidate with the deopt recorder.
+    // Match on the shared denotation predicate rather than on `== Alloca`: step 1 has only
+    // rewritten the anchor's own uses, so a home written from an interpreter-local phi (the
+    // common `Object o = new X(); ... o.f` shape -- and the only shape a `synchronized`
+    // lockee ever takes, since acquire_lock stores the local) still reads `%local_N_` here and
+    // is only renamed to the alloca by step 5.  Testing identity at this point registered the
+    // direct stores and silently skipped the phi-routed homes, which step 6 nullifies just the
+    // same, leaving those statepoints with an OopMap slot and no ObjectValue to rebuild it.
+    // See valueDenotesObject.
     YuhuDebugInformationRecorder *recorder = YuhuDebugInformationRecorder::get();
     int pool_idx = -1;
     if (auto *AnchorTag = Anchor->getMetadata("yuhu.new")) {
@@ -1969,7 +2004,7 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
             auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I);
             if (!SI)
                 continue;
-            if (SI->getValueOperand() != Alloca)
+            if (!valueDenotesObject(SI->getValueOperand(), Alloca, Handoff.Denotations))
                 continue;
             if (!SI->getMetadata("yuhu.slot.oop"))
                 continue;
@@ -2194,7 +2229,8 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
         if (SI->getValueOperand() == Alloca) {
           // Tripwire for the invariant classifyAllocation enforces: the only
           // frame-slot stores of a replaced object are decache homes the recorder
-          // was told about (`yuhu.slot.oop`, attached before step 1), handoff slots
+          // was told about (`yuhu.slot.oop`, attached at step 1 with the same
+          // valueDenotesObject test), handoff slots
           // (`yuhu.return.slot`) or inlinee parameter bindings
           // (`yuhu.inlinee.arg.slot`), and in every one of those cases step 1b
           // forwarded each reload of the slot to the alloca; either way nothing reads
@@ -2202,10 +2238,12 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
           // merges into a phi, or whose reload reaches a call or the outer `ret` makes
           // the driver refuse the candidate instead.  Monitor slots
           // (`yuhu.monitor.slot`) are deliberately NOT on this list: the runtime reads
-          // the lockee back out of that frame location, so a locked object must never
-          // be scalarized.  Tripping here means a new slot-writing channel appeared:
-          // say so at compile time instead of shipping a silently
-          // null-returning factory.
+          // the lockee back out of that frame location, so a locked object may only be
+          // scalarized once the elision pass has erased its BasicObjectLock stores
+          // (eraseMonitorSlotStores, which covers the same alias class).  Tripping here
+          // means a lock was un-deferred without its slot store going, or a new
+          // slot-writing channel appeared: say so at compile time instead of shipping a
+          // silently null-returning factory.
           assert(SI->getMetadata("yuhu.slot.oop") ||
                  SI->getMetadata("yuhu.return.slot") ||
                  SI->getMetadata("yuhu.inlinee.arg.slot"),
@@ -2997,14 +3035,20 @@ static bool elideLocksForAnchor(Function &F,
 // ADCE collects them, and the object becomes a plain NoEscape candidate that
 // scalarReplace can turn into an alloca -- the full lock-elision + scalarization win.
 // Phase C.3a scoped this to the anchor: a method may lock several distinct objects, so
-// only the stores that write THIS candidate (value == Anchor, the same predicate
-// classifyAllocation used to collect its region ids) are erased; a sibling lockee's
-// BasicObjectLock store survives for its own elision turn in the driver loop below.
-static void eraseMonitorSlotStores(Function &F, llvm::Instruction *Anchor) {
+// only the stores that write THIS candidate are erased; a sibling lockee's BasicObjectLock
+// store survives for its own elision turn in the driver loop below.  "Writes this candidate"
+// must be the classifier's own denotation test (valueDenotesObject), not SSA identity: the
+// ids in Rids were collected with exactly that test, and acquire_lock stores the interpreter
+// local -- usually a phi of the anchor -- so an identity scan attributes the region, elides
+// the stub calls and un-defers the candidate, then leaves the store behind for scalarReplace
+// step 5 to rename onto the alloca and step 6 to assert on.
+static void eraseMonitorSlotStores(Function &F, llvm::Instruction *Anchor,
+                                   const DenseSet<const Value *> &Aliases) {
   SmallVector<llvm::StoreInst *, 4> Stores;
   for (llvm::Instruction &I : instructions(F))
     if (auto *SI = dyn_cast<llvm::StoreInst>(&I))
-      if (SI->getMetadata("yuhu.monitor.slot") && SI->getValueOperand() == Anchor)
+      if (SI->getMetadata("yuhu.monitor.slot") &&
+          valueDenotesObject(SI->getValueOperand(), Anchor, Aliases))
         Stores.push_back(SI);
   for (llvm::StoreInst *SI : Stores)
     SI->eraseFromParent();
@@ -3352,12 +3396,16 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
                           !ScalarCandidates[LC.ScalarIdx].SharedBarrierRegion;
 
     // The lockee is registered as a scalar home at a statepoint exactly when scalarReplace's
-    // attach predicate fires: a !yuhu.slot.oop store whose VALUE operand is the anchor carries
-    // that statepoint id.  SlotOops itself only proves the anchor is one of the operands, so
-    // re-check value identity here (the classifier collects by reachability, not identity).
+    // attach predicate fires -- the shared valueDenotesObject test over this candidate's alias
+    // class, the same one step 1 now uses (keep the two in sync: a site this guard counts but
+    // step 1 skips would bind an eliminated MonitorValue to an ObjectValue that was never
+    // created).  SlotOops itself only proves the anchor is one of the operands, so re-check
+    // the stored value here (the classifier collects by reachability).
     auto lockeeRegisteredAt = [&](uint64_t Sid) -> bool {
+      const DenseSet<const Value *> &CandAliases =
+          ScalarCandidates[LC.ScalarIdx].Handoff.Denotations;
       for (const StoreInst *SI : ScalarCandidates[LC.ScalarIdx].SlotOops) {
-        if (SI->getValueOperand() != LC.Anchor)
+        if (!valueDenotesObject(SI->getValueOperand(), LC.Anchor, CandAliases))
           continue;
         uint64_t StoreSid = 0;
         if (slotOopStatepointId(SI, &StoreSid) && StoreSid == Sid)
@@ -3398,7 +3446,8 @@ PreservedAnalyses YuhuEscapeAnalysisPass::run(Function &F,
       // Erase the BasicObjectLock store + un-defer only when every region is safe; the object
       // then scalar-replaces and realloc_objects materializes the lockee at deopt.
       if (AllRegionsSafe) {
-        eraseMonitorSlotStores(F, LC.Anchor);
+        eraseMonitorSlotStores(F, LC.Anchor,
+                               ScalarCandidates[LC.ScalarIdx].Handoff.Denotations);
         ScalarCandidates[LC.ScalarIdx].DeferToElision = false;
         if (HasAnySafepoint)
           ConfirmedScalarMarked = true;

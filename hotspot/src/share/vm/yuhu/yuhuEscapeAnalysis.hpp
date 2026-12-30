@@ -105,7 +105,14 @@ enum class YuhuEscapeState {
 // store at the inlinee's first call is what claims that offset) are all rewritable
 // once their readers are forwarded; `yuhu.monitor.slot` (acquire_lock's
 // BasicObjectLock) is not, since the runtime stub reads the lockee back out of the
-// frame, so it stays a recorded spill for the rule in the next paragraph.  The
+// frame, so it stays a recorded spill for the rule in the next paragraph.  Lock
+// elision is the one case that removes such a spill: once the driver has confirmed
+// the region's stub calls are erased, eraseMonitorSlotStores deletes the
+// `yuhu.monitor.slot` stores whose value denotes the anchor -- matched with the
+// classifier's own denotation test (valueDenotesObject), not SSA identity, because
+// `synchronized (localVar)` stores the interpreter local's pure-copy phi rather than
+// the allocation anchor itself.  A candidate may only be scalarized once that erase
+// has run (scalarReplace step 6 asserts on any leftover).  The
 // object escapes (and is therefore not
 // replaceable) the moment it is: stored as the VALUE of a store into foreign
 // memory (including the encoded-i32 form of a putfield/putstatic), returned,
