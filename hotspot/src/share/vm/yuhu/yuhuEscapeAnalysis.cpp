@@ -2170,6 +2170,244 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
   }
   dump_stage("post_step6");
 
+  // 6a. Widen reference-field slots (stale-narrowOop fix).  Under +UseCompressedOops
+  //     the builder stores a compressed reference field as
+  //     `store i32 ..., !yuhu.narrow_oop_store`, and step 8 mirrors that i32 into the
+  //     deopt operand bundle.  An i32 is not a GC pointer, so RS4GC never relocates it:
+  //     after a full GC moves the delegate the mirror (and every in-code read that
+  //     flowed through the getfield decode) holds a stale encoding -> oopDesc::mark()
+  //     SIGSEGV.  Fix: represent each reference field of the clone as a full
+  //     `ptr addrspace(1)` (8 bytes), exactly like the -UseCompressedOops path that
+  //     already works end-to-end (basicTypeFromLLVMType -> T_OBJECT, recorder ->
+  //     Location::oop / set_oop, reassign_fields re-encodes at the real heap store).
+  //     The clone is re-laid-out with reference slots widened *in place* and ascending,
+  //     so the step 8 mirror order still matches the InstanceKlass::do_nonstatic_fields
+  //     walk reassign_fields performs.  Every field-access GEP is remapped to its clone
+  //     offset; each narrow store becomes a store of the wide oop recovered from the
+  //     narrow_oop_encode chain; each narrow load's decode is bypassed by a wide load.
+  //     Write barriers were already erased in step 0 (a scalar object never enters the
+  //     heap, so none are needed).  If any reference access cannot be rewritten we leave
+  //     the candidate untouched (the old, still-unsafe, narrow mirror) rather than emit
+  //     half-converted IR.
+  bool Widened = false;
+  llvm::DenseMap<uint64_t, uint64_t> WidenMap; // JVM field offset -> clone offset
+  {
+    const unsigned HS = oopHeaderSize();
+    if (UseCompressedOops) {
+      Klass *K = resolveAllocKlass(pool_idx, recorder);
+      YuhuFieldCollector Collector;
+      if (K != nullptr)
+        InstanceKlass::cast(K)->do_nonstatic_fields(&Collector);
+      bool HasRef = false;
+      for (const YuhuFieldInfo &Fld : Collector.Fields)
+        if (Fld.IsReference && (uint64_t)Fld.Offset >= HS) {
+          HasRef = true;
+          break;
+        }
+      if (HasRef) {
+        llvm::DenseSet<uint64_t> RefJvmOffsets;
+        uint64_t Clone = HS;
+        bool LayoutOk = true;
+        llvm::DenseMap<uint64_t, uint64_t> M;
+        for (const YuhuFieldInfo &Fld : Collector.Fields) {
+          uint64_t JvmOff = (uint64_t)Fld.Offset;
+          if (JvmOff < HS)
+            continue;
+          unsigned W;
+          if (Fld.IsReference) {
+            W = 8; // a full oop slot, matching the wide (-UseCompressedOops) model
+            RefJvmOffsets.insert(JvmOff);
+          } else {
+            llvm::Type *PT = primitiveLLVMType(Ctx, Fld.Type);
+            if (PT == nullptr) { LayoutOk = false; break; }
+            W = (unsigned)F.getDataLayout().getTypeStoreSize(PT);
+          }
+          // The clone is a private stack layout, independent of the Klass's packed
+          // heap layout: only reference slots grow (4 -> 8); primitives keep their
+          // natural store size (bool 1, short 2, int 4, long/double 8).  Each slot
+          // is aligned to min(width, 8) atop the 8-aligned alloca, so an 8-byte
+          // pointer access is always 8-aligned and never overlaps a neighbour -- no
+          // misaligned access and no SROA overlapping-slice promotion failure (the
+          // reason we relayout ascending rather than just widening in place).  M is
+          // keyed by the JVM/compressed offset (how the builder addressed the field)
+          // and valued by the clone offset every access is remapped onto.
+          unsigned Al = W < 8 ? W : 8;
+          if (Al > 1)
+            Clone = (Clone + (Al - 1)) & ~(uint64_t)(Al - 1);
+          M[JvmOff] = Clone;
+          Clone += W;
+        }
+        uint64_t NewSize = (Clone + 7) & ~(uint64_t)7;
+
+        // Given the i32 value a narrow reference store wrote, recover the wide
+        // oop that produced it.  do_field_access narrows via
+        //   trunc(i64->i32) <- [lshr <-] <opaque encode asm>(oop)
+        // (base==NULL) or trunc <- lshr <- CreateOpaqueBaseSub(oop) (base!=NULL);
+        // the encode asm carries `!yuhu.narrow_oop_encode` and its operand 0 is
+        // the ptr addrspace(1).  A stored constant 0 is a compressed null -> a
+        // wide null pointer.  Returns nullptr if the shape is not recognised.
+        auto recoverWideOop = [&](llvm::Value *V0) -> llvm::Value * {
+          llvm::SmallVector<llvm::Value *, 4> Work;
+          llvm::SmallPtrSet<llvm::Value *, 8> Seen;
+          Work.push_back(V0);
+          while (!Work.empty()) {
+            llvm::Value *V = Work.pop_back_val();
+            if (!Seen.insert(V).second)
+              continue;
+            if (llvm::isa<llvm::ConstantPointerNull>(V) && V->getType() == AS1)
+              return V;
+            if (auto *CI = llvm::dyn_cast<llvm::ConstantInt>(V)) {
+              if (CI->isZero())
+                return llvm::ConstantPointerNull::get(AS1);
+              continue;
+            }
+            if (auto *CB = llvm::dyn_cast<llvm::CallBase>(V)) {
+              if (CB->getMetadata("yuhu.narrow_oop_encode") && CB->arg_size() >= 1) {
+                llvm::Value *A = CB->getArgOperand(0);
+                if (A->getType() == AS1)
+                  return A;
+                Work.push_back(A);
+              }
+              continue;
+            }
+            if (auto *C = llvm::dyn_cast<llvm::CastInst>(V)) {
+              Work.push_back(C->getOperand(0));
+              continue;
+            }
+            if (auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(V)) {
+              Work.push_back(BO->getOperand(0));
+              continue;
+            }
+          }
+          return nullptr;
+        };
+        // Given a narrow i32 field load, find the wide ptr addrspace(1) the
+        // builder's decode_heap_oop produced from it (the inttoptr at the end of
+        //   zext <- opaque lsl asm <- [add base] <- inttoptr).
+        // Replacing that value with a direct wide load makes the field's SSA
+        // value a relocatable pointer; the old decode scaffolding dies to ADCE.
+        auto findDecodeResult = [&](llvm::LoadInst *L) -> llvm::Value * {
+          llvm::SmallVector<llvm::Value *, 8> Work;
+          llvm::SmallPtrSet<llvm::Value *, 16> Seen;
+          Work.push_back(L);
+          while (!Work.empty()) {
+            llvm::Value *V = Work.pop_back_val();
+            for (llvm::User *U : V->users()) {
+              if (!Seen.insert(U).second)
+                continue;
+              if (auto *ITP = llvm::dyn_cast<llvm::IntToPtrInst>(U))
+                if (ITP->getType()->getPointerAddressSpace() == 1)
+                  return ITP;
+              if (llvm::isa<llvm::CastInst>(U) || llvm::isa<llvm::BinaryOperator>(U) ||
+                  llvm::isa<llvm::CallBase>(U))
+                Work.push_back(U);
+            }
+          }
+          return nullptr;
+        };
+
+        struct RStore { llvm::StoreInst *SI; llvm::Value *Wide; uint64_t NewOff; };
+        struct RLoad  { llvm::LoadInst *LI; llvm::Value *Dec; uint64_t NewOff; };
+        struct RPrim  { llvm::Instruction *AI; unsigned OpIdx; uint64_t NewOff; };
+        llvm::SmallVector<RStore, 4> RStores;
+        llvm::SmallVector<RLoad, 4>  RLoads;
+        llvm::SmallVector<RPrim, 4>  RPrims;
+        bool PlanOk = LayoutOk;
+        if (PlanOk) {
+          for (llvm::BasicBlock &BB : F) {
+            for (llvm::Instruction &I : BB) {
+              if (auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+                uint64_t O = 0;
+                if (!constantOffsetFromAlloca(SI->getPointerOperand(), Alloca, O))
+                  continue;
+                if (O < HS)
+                  continue;
+                auto It = M.find(O);
+                if (It == M.end())
+                  continue;
+                if (RefJvmOffsets.count(O)) {
+                  llvm::Value *W = recoverWideOop(SI->getValueOperand());
+                  if (W == nullptr) { PlanOk = false; break; }
+                  RStores.push_back({SI, W, It->second});
+                } else if (It->second != O) {
+                  RPrims.push_back({SI, 1, It->second});
+                }
+              } else if (auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+                uint64_t O = 0;
+                if (!constantOffsetFromAlloca(LI->getPointerOperand(), Alloca, O))
+                  continue;
+                if (O < HS)
+                  continue;
+                auto It = M.find(O);
+                if (It == M.end())
+                  continue;
+                if (RefJvmOffsets.count(O)) {
+                  llvm::Value *D = findDecodeResult(LI);
+                  if (D == nullptr) { PlanOk = false; break; }
+                  RLoads.push_back({LI, D, It->second});
+                } else if (It->second != O) {
+                  RPrims.push_back({LI, 0, It->second});
+                }
+              }
+            }
+            if (!PlanOk)
+              break;
+          }
+        }
+        if (PlanOk) {
+          // Reference stores: a StoreInst yields no SSA value, so its users are
+          // only the operands it reads -- replacement is therefore direct.  The
+          // IRBuilder is positioned at R.SI, so NS is inserted immediately before
+          // the old narrow store at the same program point; erasing R.SI right
+          // after completes the swap.  NS needs no persistent handle: step 8
+          // rediscovers the field by scanning alloca-rooted stores, not through a
+          // saved pointer.  The truncate/encode-asm chain that fed R.SI loses its
+          // last user here and is swept by the ADCE that runs after EA.
+          for (const RStore &R : RStores) {
+            llvm::IRBuilder<> B(R.SI);
+            llvm::Value *Addr = B.CreateConstGEP1_64(Int8Ty, Alloca, R.NewOff, "scalar_ref");
+            llvm::StoreInst *NS = B.CreateStore(R.Wide, Addr);
+            NS->setAlignment(llvm::Align(8));
+            R.SI->eraseFromParent();
+          }
+          // Reference loads: unlike a store, a load produces an SSA value that the
+          // builder's decode_heap_oop chain still consumes (zext -> opaque lsl asm
+          // -> inttoptr), so R.LI cannot be erased here -- it has live users.
+          // The value the program actually reads is the terminating inttoptr
+          // (R.Dec); redirecting its uses to the new wide load NL makes every
+          // consumer read the pointer directly, and the old narrow load plus the
+          // whole decode chain become dead, removed by the same ADCE pass.  Net
+          // effect equals a replace, but tearing down the chain node-by-node now
+          // is unnecessary and riskier than letting ADCE do it.
+          for (const RLoad &R : RLoads) {
+            llvm::IRBuilder<> B(R.LI);
+            llvm::Value *Addr = B.CreateConstGEP1_64(Int8Ty, Alloca, R.NewOff, "scalar_ref");
+            llvm::LoadInst *NL = B.CreateLoad(AS1, Addr);
+            NL->setAlignment(llvm::Align(8));
+            R.Dec->replaceAllUsesWith(NL);
+          }
+          for (const RPrim &R : RPrims) {
+            llvm::IRBuilder<> B(R.AI);
+            llvm::Value *Addr = B.CreateConstGEP1_64(Int8Ty, Alloca, R.NewOff, "scalar_fld");
+            R.AI->setOperand(R.OpIdx, Addr);
+          }
+          Alloca->setAllocatedType(llvm::ArrayType::get(Int8Ty, NewSize));
+          Size = NewSize;
+          WidenMap = std::move(M);
+          Widened = true;
+          if (YuhuTraceScalarReplacement)
+            errs() << "YuhuScalarStep6a: " << F.getName() << " idx=" << Idx
+                   << " widened ref slots stores=" << RStores.size()
+                   << " loads=" << RLoads.size() << " newsize=" << NewSize << "\n";
+        } else if (YuhuTraceScalarReplacement) {
+          errs() << "YuhuScalarStep6a: " << F.getName() << " idx=" << Idx
+                 << " REFUSED widen (unrecoverable ref access), keeping narrow mirror\n";
+        }
+      }
+    }
+  }
+  dump_stage("post_step6a");
+
   // 6b. Give every primitive instance field of the scalar object a defined
   //     default at creation, restoring what do_new's erased heap memset used to
   //     provide.  A field the compiled scope never writes has no reaching store,
@@ -2205,19 +2443,29 @@ static void scalarReplace(llvm::Instruction *Anchor, uint64_t Size, llvm::Functi
       InitB.SetInsertPoint(&Entry, Entry.end());
     for (const YuhuFieldInfo &Fld : Collector.Fields) {
       uint64_t Off = (uint64_t)Fld.Offset;
+      // Step 6a re-lays the clone with widened (8-byte) reference slots; every
+      // field -- reference *and* primitive that a widened predecessor shifted --
+      // must default-init at its clone offset, not the JVM offset, so its store
+      // agrees with the remapped getfield/putfield accesses and SROA slices.
+      if (Widened) {
+        auto WIt = WidenMap.find(Off);
+        if (WIt != WidenMap.end())
+          Off = WIt->second;
+      }
       // Pick the LLVM storage type so it matches exactly what do_field_access
       // lowers this field's getfield/putfield to (YuhuContext::to_arrayType): a
       // primitive's integer/float width, a compressed reference as i32, or a wide
       // reference as a ptr addrspace(1).  A mismatch splits the SROA range and
-      // mis-types the step 8 mirror.
+      // mis-types the step 8 mirror.  When step 6a widened the reference slots
+      // the field is a full oop (ptr addrspace(1)) even under +UseCompressedOops.
       llvm::Type *Ty;
       bool narrowStore = false;
       if (Fld.IsReference) {
-        if (UseCompressedOops) {
+        if (Widened || !UseCompressedOops) {
+          Ty = AS1;                        // wide oop field: a ptr addrspace(1) null
+        } else {
           Ty = llvm::Type::getInt32Ty(Ctx); // narrowOop; null compresses to the constant 0
           narrowStore = true;
-        } else {
-          Ty = AS1;                        // wide oop field: a ptr addrspace(1) null
         }
       } else {
         Ty = primitiveLLVMType(Ctx, Fld.Type);
